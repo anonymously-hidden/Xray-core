@@ -31,7 +31,7 @@ const (
 	driveMaxAttempts    = 8
 	driveTimeout        = time.Minute
 	driveReconnectGrace = 45 * time.Second
-	driveRequestSpacing = time.Second / 80
+	driveRequestSpacing = time.Second / 8 // Per process, including setup, discovery, retries and cleanup.
 	driveInitialBackoff = 200 * time.Millisecond
 	driveMaxBackoff     = 8 * time.Second
 	cleanupRetryDelay   = 2 * time.Second
@@ -70,17 +70,22 @@ type driveStorage struct {
 }
 
 type driveShared struct {
-	folder, space, tokenForm           string
-	tokenClient                        *http.Client
-	pools                              [laneCount]*connPool
-	permits                            [laneCount]chan struct{}
-	headMedia                          chan struct{} // reserved HTTP permits, same media pool
-	mu                                 sync.Mutex
-	oauth                              atomic.Pointer[driveToken]
-	coolUntil, nextRequest, nextDelete time.Time
-	coolDelay                          time.Duration
-	tokenLock                          chan struct{}
+	folder, space, tokenForm string
+	tokenClient              *http.Client
+	pools                    [laneCount]*connPool
+	permits                  [laneCount]chan struct{}
+	headMedia                chan struct{} // reserved HTTP permits, same media pool
+	oauth                    atomic.Pointer[driveToken]
+	mu                       sync.Mutex
+	coolUntil                time.Time
+	coolDelay                time.Duration
+	tokenLock                chan struct{}
 }
+
+var (
+	driveStarts    = make(chan struct{}, 1)
+	nextDriveStart time.Time // Protected by driveStarts, shared across profiles and reconnects.
+)
 
 func newDriveStorage(settings *internet.MemoryStreamConfig, config *Config) (*driveStorage, error) {
 	if config.RemoteFolder == "" || len(config.Secrets) != 3 || slices.Contains(config.Secrets, "") {
@@ -146,8 +151,8 @@ func (s *driveStorage) Close() error {
 
 func flatten(name string) string { return strings.ReplaceAll(name, "/", flatSeparator) }
 
-func (s *driveStorage) getMedia(ctx context.Context, id string, limit int64) ([]byte, error) {
-	return s.request(ctx, mediaLane, http.MethodGet, filesURL+"/"+url.PathEscape(id)+"?alt=media&supportsAllDrives=true", "", nil, limit, nil)
+func driveMediaURL(id string) string {
+	return filesURL + "/" + url.PathEscape(id) + "?alt=media&supportsAllDrives=true"
 }
 
 var driveQueryEscapes = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
@@ -254,7 +259,7 @@ func (s *driveStorage) delayRequests(h http.Header) {
 	if delay <= 0 {
 		s.coolDelay = min(30*time.Second, max(2*time.Second, 2*s.pressure(now)))
 		delay = jitter(s.coolDelay)
-		errors.LogDebug(context.Background(), "xdrive quota pause ", max(delay, retry), "; request spacing ", s.coolDelay/40)
+		errors.LogDebug(context.Background(), "xdrive quota pause ", max(delay, retry), "; request spacing ", driveRequestSpacing+s.coolDelay/40)
 	}
 	s.coolUntil = now.Add(max(delay, retry))
 }
@@ -264,22 +269,26 @@ func (s *driveStorage) pressure(now time.Time) time.Duration {
 	return s.coolDelay >> max(0, now.Sub(s.coolUntil)/time.Minute)
 }
 
-// Charge actual admissions. A cooldown invalidates all earlier wake-up times.
-func (s *driveStorage) pace(ctx context.Context, next *time.Time, interval time.Duration) error {
+// Wait out this profile's cooldown outside the process-wide start queue.
+func (s *driveStorage) pace(ctx context.Context, interval time.Duration) error {
 	for {
+		if delay := -s.sinceCooldown(time.Time{}); delay > 0 && sleepContext(ctx, delay) != nil {
+			return ctx.Err()
+		}
+		if err := sendUntil(ctx, driveStarts, struct{}{}, nil, nil); err != nil {
+			return err
+		}
+		err := sleepContext(ctx, time.Until(nextDriveStart))
 		s.mu.Lock()
 		now := time.Now()
-		delay := next.Sub(now)
-		if next == &s.nextRequest {
-			delay = max(delay, s.coolUntil.Sub(now))
-			interval = max(driveRequestSpacing, s.pressure(now)/40)
-		}
-		if delay <= 0 {
-			*next = now.Add(interval)
+		ready := !now.Before(s.coolUntil)
+		if ready && err == nil {
+			nextDriveStart = now.Add(interval + s.pressure(now)/40)
 		}
 		s.mu.Unlock()
-		if delay <= 0 || sleepContext(ctx, delay) != nil {
-			return ctx.Err()
+		<-driveStarts
+		if ready || err != nil {
+			return err
 		}
 	}
 }
@@ -299,13 +308,13 @@ func multipartBody(metadata, data []byte) ([]byte, string) {
 }
 
 // One cancellable admission queue for refreshes and file requests across lanes.
-func (s *driveStorage) admit(ctx context.Context) (string, error) {
+func (s *driveStorage) admit(ctx context.Context, interval time.Duration) (string, error) {
 	if err := sendUntil(ctx, s.tokenLock, struct{}{}, nil, nil); err != nil {
 		return "", err
 	}
 	defer func() { <-s.tokenLock }()
 	for {
-		if err := s.pace(ctx, &s.nextRequest, driveRequestSpacing); err != nil {
+		if err := s.pace(ctx, interval); err != nil {
 			return "", err
 		}
 		if cached := s.oauth.Load(); cached != nil && (isAuthError(cached.err) || time.Now().Before(cached.expires)) {
@@ -350,7 +359,6 @@ var (
 	errSessionInUse = errors.New("session is live or already being collected")
 	errDriveScope   = errors.New("Drive file does not belong to the announced session")
 	errDriveRange   = errors.New("Drive range not yet available")
-	errCredit       = errors.New("invalid receiver watermark")
 	driveStatusErrs = map[int]error{http.StatusNotFound: errNotFound, http.StatusRequestedRangeNotSatisfiable: errDriveRange}
 )
 
@@ -364,7 +372,11 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 	unauthorized := 0
 	send := func() (bool, error) {
 		defer func() { <-permits }()
-		token, err := s.admit(ctx)
+		interval := driveRequestSpacing
+		if method == http.MethodDelete {
+			interval = 200 * time.Millisecond
+		}
+		token, err := s.admit(ctx, interval)
 		if err != nil {
 			_, retry := err.(tokenRetry) // No file request has been sent yet.
 			return retry, err
@@ -453,7 +465,7 @@ type driveFile struct {
 	Parents     []string `json:"parents,omitempty"`
 }
 
-func (s *driveStorage) writeFile(ctx context.Context, id, name, description string, payload []byte, covered func() bool) error {
+func (s *driveStorage) writeFile(ctx context.Context, id, name, description string, payload []byte, covered func(string) bool) error {
 	f := driveFile{Description: description}
 	method, path := http.MethodPatch, "/"+url.PathEscape(id)
 	if name != "" {
@@ -486,7 +498,7 @@ func (s *driveStorage) writeFile(ctx context.Context, id, name, description stri
 	defer cancel()
 	watcher.Go(func() {
 		defer cancel()
-		for start := time.Now(); s.sinceCooldown(start) < driveReconnectGrace && (covered == nil || !covered()); {
+		for start := time.Now(); s.sinceCooldown(start) < driveReconnectGrace && (covered == nil || !covered("")); {
 			if sleepContext(verify, driveInitialBackoff) != nil {
 				return
 			}
@@ -494,14 +506,14 @@ func (s *driveStorage) writeFile(ctx context.Context, id, name, description stri
 	})
 	for delay := driveInitialBackoff; verify.Err() == nil; delay = min(2*delay, 2*time.Second) {
 		stored, e := s.readFile(verify, id, "name,description")
-		if e == nil && stored.Description == description && (name == "" || stored.Name == f.Name) {
+		if e == nil && (name == "" || stored.Name == f.Name) && (stored.Description == description || covered != nil && covered(stored.Description)) {
 			return nil
 		}
 		if isAuthError(e) || sleepContext(verify, delay) != nil {
 			break
 		}
 	}
-	if covered != nil && covered() {
+	if covered != nil && covered("") {
 		return nil
 	}
 	return err
@@ -605,30 +617,28 @@ func (s *driveStorage) readRing(ctx context.Context, session string, e Entry) (*
 	if e.driveDescription != slotMagic {
 		return nil, nil
 	}
-	data, err := s.getMedia(ctx, e.driveID, driveMaxAnnounce)
-	if err != nil {
-		return nil, err
-	}
 	var r ring
-	if err := json.Unmarshal(data, &r); err != nil {
+	if err := s.getJSON(ctx, mediaLane, driveMediaURL(e.driveID), driveMaxAnnounce, &r, nil); err != nil {
 		return nil, err
 	}
 	depth := len(r.Up.Slots)
-	if depth < 2 || depth > maxConcurrency || len(r.Down.Slots) != depth || r.Tick < 25 || r.Tick > 1000 {
+	if depth < 2 || depth > slotBankSize || len(r.Down.Slots) != depth || r.Tick < 25 || r.Tick > 1000 || !distinctIDs(slices.Concat(r.Up.Slots, r.Down.Slots, []string{e.driveID})) {
 		return nil, errDriveScope
 	}
 	r.Up.name, r.Down.name = uplinkPrefix(session), downlinkPrefix(session)
-	// Bind every peer-selected ID before allowing either media reads or clears.
 	files, err := s.lookup(ctx, sessionPrefix(session), true)
 	if err != nil {
 		return nil, err
 	}
 	for _, t := range []slotTable{r.Up, r.Down} {
-		for i, id := range t.ids() {
+		for i, id := range t.Slots {
 			if files[id].Name != flatten(t.filename(i)) {
 				return nil, errDriveScope
 			}
 		}
+	}
+	if err := s.writeFile(ctx, e.driveID, "", slotAccepted, nil, nil); err != nil {
+		return nil, err
 	}
 	return &r, nil
 }
@@ -640,9 +650,6 @@ func (s *driveStorage) Delete(ctx context.Context, name string) error {
 	}
 	delete(ids, "")
 	for id := range ids {
-		if err := s.pace(ctx, &s.nextDelete, 200*time.Millisecond); err != nil { // Cleanup has its own pacing clock.
-			return err
-		}
 		target := filesURL + "/" + url.PathEscape(id) + "?supportsAllDrives=true"
 		if _, err := s.request(ctx, metadataLane, http.MethodDelete, target, "", nil, 4096, nil); err != nil && err != errNotFound {
 			return err

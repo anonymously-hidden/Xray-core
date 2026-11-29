@@ -58,7 +58,7 @@ func newConn(ctx context.Context, storage Storage, writePrefix, readPrefix strin
 
 func newSlotConn(ctx context.Context, store *driveStorage, write, read slotTable, p params, onClose func()) *Conn {
 	c := baseConn(ctx, onClose)
-	r := &slotReader{slotDirection: slotDirection{c, store, read, p}, ch: make(chan []byte, 2), done: make(chan struct{})}
+	r := &slotReader{slotDirection: slotDirection{c, store, read, p}, ch: make(chan []byte, 2), done: make(chan struct{}), wake: make(chan struct{}, 1)}
 	c.reader, c.writer = r, newSlotWriter(slotDirection{c, store, write, p})
 	go r.run()
 	return c

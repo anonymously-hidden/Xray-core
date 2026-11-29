@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,12 +23,13 @@ import (
 )
 
 const (
-	slotMagic        = "XDRVGET1"
+	slotMagic        = "XDRVGET2"
+	slotAccepted     = "ACCEPTED:" + slotMagic
 	slotHeader       = 64
 	slotBlock        = 16 << 10
 	slotMaxFrame     = 2 << 20
-	slotByteWindow   = 96 << 20
-	slotReadAhead    = 24
+	slotBankSize     = 4
+	slotHeartbeat    = 15 * time.Second
 	slotStallTimeout = time.Minute
 )
 
@@ -46,53 +48,45 @@ type ring struct {
 }
 
 type slotTable struct {
-	Slots     []string `json:"s"`
-	Watermark string   `json:"w"`
-	name      string
+	Slots []string `json:"s"`
+	name  string
 }
 
-func (t slotTable) ids() []string { return append(slices.Clone(t.Slots), t.Watermark) }
+func distinctIDs(ids []string) bool {
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] || !slotIDPattern.MatchString(id) {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
 
 func (t slotTable) filename(i int) string {
-	if i == len(t.Slots) {
-		return t.name + "/w"
-	}
 	return t.name + "/s" + strconv.Itoa(i)
 }
 
 func (s *driveStorage) createRing(ctx context.Context, session string, p params) (ring, string, error) {
-	depth := max(2, p.concurrency)
-	count := 2*(depth+1) + 1 // Both slot tables, their watermarks and the announcement.
+	depth := min(slotBankSize, max(2, p.concurrency))
+	count := 2*depth + 1 // Reserve both banks and the announcement in one call.
 	var batch struct{ IDs []string }
 	target := fmt.Sprintf("%s/generateIds?count=%d&space=%s", filesURL, count, s.space)
 	if err := s.getJSON(ctx, metadataLane, target, 256<<10, &batch, nil); err != nil {
 		return ring{}, "", err
 	}
 	ids := batch.IDs
-	seen := make(map[string]bool, count)
-	for _, id := range ids {
-		if slotIDPattern.MatchString(id) {
-			seen[id] = true
-		}
-	}
-	if len(ids) != count || len(seen) != count {
+	if len(ids) != count || !distinctIDs(ids) {
 		return ring{}, "", errors.New("invalid Drive ID batch")
 	}
-	table := func(batch []string, name string) slotTable { return slotTable{batch[:depth:depth], batch[depth], name} }
-	r := ring{table(ids, uplinkPrefix(session)), table(ids[depth+1:], downlinkPrefix(session)), int(p.flushInterval.Milliseconds())}
+	r := ring{slotTable{ids[:depth:depth], uplinkPrefix(session)}, slotTable{ids[depth : 2*depth : 2*depth], downlinkPrefix(session)}, int(p.flushInterval.Milliseconds())}
 	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(16)
 	for _, t := range []slotTable{r.Up, r.Down} {
-		for i, id := range t.ids() {
-			g.Go(func() error {
-				if i == depth {
-					return s.writeFile(ctx, id, t.filename(i), "-1", nil, nil)
-				}
-				return s.writeFile(ctx, id, t.filename(i), "INIT", frameBody('I', -1, nil), nil)
-			})
+		for i, id := range t.Slots {
+			g.Go(func() error { return s.writeFile(ctx, id, t.filename(i), "INIT", frameBody('I', -1, nil), nil) })
 		}
 	}
-	return r, ids[len(ids)-1], g.Wait()
+	return r, ids[2*depth], g.Wait()
 }
 
 func sendUntil[T any](ctx context.Context, dst chan<- T, value T, deadline, closing <-chan struct{}) error {
@@ -182,15 +176,16 @@ func (w *slotWriter) writeUntil(p []byte, deadline, closing <-chan struct{}) (in
 }
 
 func (w *slotWriter) pollCredit(ctx context.Context) {
-	for sleepContext(ctx, w.store.cadence(300*time.Millisecond)) == nil {
-		f, err := w.store.readFile(ctx, w.table.Watermark, "description")
-		if err == nil {
-			n, err := strconv.ParseInt(f.Description, 10, 64)
-			if err != nil || n < -1 || n > w.started.Load() {
-				w.fail(errCredit)
-				return
-			}
-			w.acked.Store(max(n, w.acked.Load()))
+	for delay := 300 * time.Millisecond; sleepContext(ctx, delay) == nil; {
+		delay = w.store.cadence(300 * time.Millisecond)
+		n := w.acked.Load() + 1
+		if n > w.started.Load() {
+			continue
+		}
+		f, err := w.store.readFile(ctx, w.id(n), "description")
+		if err == nil && f.Description == "READ:"+strconv.FormatInt(n, 10) {
+			w.acked.Store(n) // Only a contiguous run of confirmed clears grants credit.
+			delay = 0
 		} else if isAuthError(err) {
 			w.fail(err)
 			return
@@ -201,7 +196,6 @@ func (w *slotWriter) pollCredit(ctx context.Context) {
 func (w *slotWriter) run() {
 	defer close(w.done)
 	writes, ctx := errgroup.WithContext(w.ctx)
-	writes.SetLimit(32)
 	var poller sync.WaitGroup
 	defer poller.Wait()
 	defer func() { w.failOn(writes.Wait()) }() // Wait cancels the credit poller.
@@ -209,12 +203,11 @@ func (w *slotWriter) run() {
 	tick := time.NewTicker(w.flushInterval)
 	defer tick.Stop()
 	depth := int64(len(w.table.Slots))
-	through := make([]int64, depth)
 	fences := make([]chan struct{}, depth)
 	var buf bytes.Buffer
-	var sent, credited int64
 	lastAck := int64(-1)
 	lastProgress := time.Now()
+	lastFrame := lastProgress
 	closing := w.closing
 	finished := false
 	for ctx.Err() == nil {
@@ -233,31 +226,30 @@ func (w *slotWriter) run() {
 			continue
 		case <-tick.C:
 		}
-		cadence := w.store.cadence(w.flushInterval)
-		tick.Reset(cadence)
+		tick.Reset(w.store.cadence(max(w.flushInterval, 2*driveRequestSpacing)))
 		if ack := w.acked.Load(); ack > lastAck {
-			lastAck, credited, lastProgress = ack, through[ack%depth], time.Now()
+			lastAck, lastProgress = ack, time.Now()
 			if closing == nil {
 				w.markProgress()
 			}
 		}
 		seq := w.started.Load() + 1
 		pos := seq % depth
-		room := slotByteWindow - (sent - credited)
 		if finished && lastAck == seq-1 {
 			return
 		}
-		slowPeer := cadence > w.flushInterval || time.Since(lastProgress) >= 2*time.Second
-		idleAhead := slowPeer && closing != nil && buf.Len() == 0 && seq-lastAck > 8
-		blocked := seq-depth > lastAck || fences[pos] != nil && !isClosedChan(fences[pos]) || room == 0 && buf.Len() > 0
-		if finished || blocked || idleAhead || w.store.cooling() {
+		if closing != nil && buf.Len() == 0 && time.Since(lastFrame) < slotHeartbeat {
+			continue
+		}
+		blocked := seq-depth > lastAck || fences[pos] != nil && !isClosedChan(fences[pos])
+		if finished || blocked || w.store.cooling() {
 			if w.remaining(lastProgress) <= 0 {
 				w.fail(errors.New("timed out waiting for slot reuse"))
 				return
 			}
 			continue
 		}
-		n := min(buf.Len(), w.segmentBytes, int(room))
+		n := min(buf.Len(), w.segmentBytes)
 		kind := byte('D')
 		switch {
 		case n == 0 && closing == nil:
@@ -266,14 +258,14 @@ func (w *slotWriter) run() {
 			kind = 'E'
 		}
 		wire := frameBody(kind, seq, buf.Next(n))
-		sent += int64(n)
+		lastFrame = time.Now()
 		stored := make(chan struct{})
-		fences[pos], through[pos] = stored, sent
+		fences[pos] = stored
 		w.started.Store(seq)
 		writes.Go(func() error {
 			defer close(stored)
 			desc := fmt.Sprintf("%c:%d", kind, seq)
-			return w.store.writeFile(ctx, w.id(seq), "", desc, wire, func() bool { return w.acked.Load() >= seq })
+			return w.store.writeFile(ctx, w.id(seq), "", desc, wire, func(string) bool { return w.acked.Load() >= seq })
 		})
 	}
 }
@@ -287,6 +279,7 @@ type slotReader struct {
 	slotDirection
 	ch   chan []byte
 	done chan struct{}
+	wake chan struct{}
 }
 
 type slotRead struct {
@@ -296,15 +289,19 @@ type slotRead struct {
 	promoted time.Time // Set before closing head.
 	kind     byte
 	size     int
-	hit      time.Time // Local start of the GET that first observed this generation.
-	miss     time.Time // Start of the last GET which saw an older generation.
+	ready    chan struct{} // Closed when the expected generation is visible.
 	err      error
 }
 
 func (r *slotReader) chunks() <-chan []byte { return r.ch }
 func (r *slotReader) wait()                 { <-r.done }
 func (r *slotReader) Err() error            { return cmp.Or(context.Cause(r.ctx), io.EOF) }
-func (r *slotReader) Wake()                 {} // Predictive reads run independently of local writes.
+func (r *slotReader) Wake() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
 
 // pos is the next undelivered payload byte. A 200 fallback may repeat the
 // beginning of the frame; verify those blocks but never emit them again.
@@ -315,7 +312,6 @@ func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos 
 		read.byteRange = fmt.Sprintf("bytes=%d-%d", start/slotBlock*(slotHeader+slotBlock), wireSize(end)-1)
 		read.size = end - start
 	}
-	issued := time.Now()
 	read.consume = func(resp *http.Response) error {
 		at := 0
 		switch resp.StatusCode {
@@ -348,7 +344,8 @@ func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos 
 				return errSlotFrame
 			}
 			if j.kind == 0 {
-				j.kind, j.size, j.hit = kind, size, issued
+				j.kind, j.size = kind, size
+				close(j.ready)
 			} else if kind != j.kind || size != j.size {
 				return errSlotFrame
 			}
@@ -375,7 +372,7 @@ func (r *slotReader) get(ctx context.Context, j *slotRead, read *mediaRead, pos 
 			}
 		}
 	}
-	_, err := r.store.getMedia(context.WithValue(ctx, mediaReadKey{}, read), r.id(j.seq), 0)
+	_, err := r.store.request(context.WithValue(ctx, mediaReadKey{}, read), mediaLane, http.MethodGet, driveMediaURL(r.id(j.seq)), "", nil, 0, nil)
 	return err
 }
 
@@ -384,8 +381,7 @@ func (r *slotReader) fetch(ctx context.Context, j *slotRead) error {
 	ctx = context.WithValue(ctx, spanRescueKey{}, func() bool { return isClosedChan(j.head) && !r.store.cooling() })
 	pos := 0
 	var read mediaRead
-	for backoff := r.flushInterval / 4; ; backoff = min(backoff*2, 400*time.Millisecond) {
-		issued := time.Now()
+	for backoff := r.flushInterval; ; backoff = min(backoff*2, 2*time.Second) {
 		err := r.get(ctx, j, &read, &pos, 0, j.data)
 		if err == nil || err == errSlotFrame || isAuthError(err) {
 			return err
@@ -396,14 +392,14 @@ func (r *slotReader) fetch(ctx context.Context, j *slotRead) error {
 		if isClosedChan(j.head) && r.remaining(j.promoted) <= 0 {
 			return errors.New("missing media sequence ", j.seq).Base(err)
 		}
-		if !j.miss.IsZero() && waitContext(ctx, j.head) != nil {
+		if waitContext(ctx, j.head) != nil {
 			return ctx.Err()
 		}
-		if err == errSlotPending || err == errNotFound {
-			j.miss = issued
-		}
-		if sleepContext(ctx, r.store.cadence(backoff)) != nil {
+		select {
+		case <-ctx.Done():
 			return ctx.Err()
+		case <-r.wake:
+		case <-time.After(r.store.cadence(backoff)):
 		}
 	}
 	resume := func(ctx context.Context, from, to int, read mediaRead, out chan<- []byte) error {
@@ -436,53 +432,21 @@ func (r *slotReader) fetch(ctx context.Context, j *slotRead) error {
 	return nil
 }
 
-// Drain the ordered delivery queue in batches. Every clear in a batch must
-// have committed before its watermark can free even one slot for the next lap.
-func (r *slotReader) receipts(in <-chan int64) error {
-	for first := range in {
-		last := first
-		for range len(in) {
-			last = <-in
-		}
-		g, ctx := errgroup.WithContext(r.ctx)
-		g.SetLimit(16)
-		for n := first; n <= last; n++ {
-			g.Go(func() error {
-				return r.store.writeFile(ctx, r.id(n), "", fmt.Sprintf("READ:%d", n), frameBody('R', n, nil), nil)
-			})
-		}
-		if err := g.Wait(); err != nil {
-			return err
-		}
-		if err := r.store.writeFile(r.ctx, r.table.Watermark, "", strconv.FormatInt(last, 10), nil, nil); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (r *slotReader) run() {
 	defer close(r.done)
 	defer close(r.ch)
 	ctx, cancel := context.WithCancel(r.ctx)
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	acks := make(chan int64, len(r.table.Slots))
-	workers.Go(func() { r.failOn(r.receipts(acks)) })
-	defer close(acks)
+	var clears errgroup.Group
+	clears.SetLimit(len(r.table.Slots))
+	defer clears.Wait()
 	defer cancel()
-	width := min(slotReadAhead, len(r.table.Slots))
-	jobs := make(chan *slotRead, width-1)
-	var phase atomic.Int64
-	origin := time.Now()
+	jobs := make(chan *slotRead, len(r.table.Slots)-1)
 	workers.Go(func() {
 		defer close(jobs)
 		for n := int64(0); ctx.Err() == nil; n++ {
-			due := origin.Add(time.Duration(n)*r.flushInterval + time.Duration(phase.Load()))
-			if sleepContext(ctx, time.Until(due)) != nil {
-				return
-			}
-			j := &slotRead{seq: n, data: make(chan []byte, slotMaxFrame/slotBlock), head: make(chan struct{})}
+			j := &slotRead{seq: n, data: make(chan []byte, slotMaxFrame/slotBlock), head: make(chan struct{}), ready: make(chan struct{})}
 			if sendUntil(ctx, jobs, j, nil, nil) != nil {
 				return
 			}
@@ -490,13 +454,11 @@ func (r *slotReader) run() {
 				defer close(j.data)
 				j.err = r.fetch(ctx, j)
 			})
-			if r.store.cadence(0) > r.flushInterval && waitContext(ctx, j.head) != nil {
-				return // One speculative GET while the request budget is tight.
+			if waitContext(ctx, j.ready) != nil || j.kind == 'F' {
+				return
 			}
 		}
 	})
-	var misses int
-	var adjusted time.Time
 	for j := range jobs {
 		j.promoted = time.Now()
 		close(j.head) // Promotion never cancels a progressing request.
@@ -512,21 +474,17 @@ func (r *slotReader) run() {
 			r.fail(j.err)
 			return
 		}
-		// Probe slightly earlier on hits. Re-anchor after consecutive stale
-		// generations, using local GET start times (no synchronized clocks).
-		if !j.miss.IsZero() {
-			misses++
-		} else {
-			misses = 0
-			phase.Add(-int64(r.flushInterval / 16))
-		}
-		if misses >= 2 && time.Since(adjusted) >= time.Second {
-			visible := j.miss.Add(j.hit.Sub(j.miss) / 2)
-			phase.Store(int64(visible.Sub(origin) - time.Duration(j.seq)*r.flushInterval))
-			adjusted = time.Now()
-			misses = 0
-		}
-		if sendUntil(ctx, acks, j.seq, nil, nil) != nil || j.kind == 'F' {
+		clears.Go(func() error {
+			covered := func(desc string) bool {
+				kind, number, _ := strings.Cut(desc, ":")
+				n, err := strconv.ParseInt(number, 10, 64)
+				return err == nil && n > j.seq && r.id(n) == r.id(j.seq) && slices.Contains([]string{"D", "E", "F", "READ"}, kind)
+			}
+			err := r.store.writeFile(r.ctx, r.id(j.seq), "", fmt.Sprintf("READ:%d", j.seq), frameBody('R', j.seq, nil), covered)
+			r.failOn(err)
+			return err
+		})
+		if j.kind == 'F' {
 			return
 		}
 	}

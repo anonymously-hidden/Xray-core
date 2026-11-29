@@ -138,16 +138,14 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			release()
 			return nil, err
 		}
-		conn := newSlotConn(context.Background(), slots, r.Up, r.Down, p, release)
 		announce, _ := json.Marshal(r)
-		// The listener may delete the announcement before its POST reply arrives.
-		if err := slots.writeFile(ctx, id, announceName(session, time.Now()), slotMagic, announce, func() bool { return conn.writer.(*slotWriter).acked.Load() >= 0 }); err != nil {
-			conn.fail(err)
-			conn.Close()
+		err = slots.writeFile(ctx, id, announceName(session, time.Now()), slotMagic, announce, func(desc string) bool { return desc == slotAccepted })
+		if err != nil {
+			release()
 			return nil, err
 		}
 		errors.LogInfo(ctx, "opened session ", session, " in ", len(r.Up.Slots), " slots")
-		return conn, nil
+		return newSlotConn(context.Background(), slots, r.Up, r.Down, p, release), nil
 	}
 
 	wal := storage.(Storage)
@@ -269,6 +267,9 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 		l.announcements[listed.Name] = a
 		if handled {
 			l.handled[id] = now
+			if listed.driveID != "" && now.Before(expires) {
+				continue
+			} // Keep the admission receipt available for POST readback.
 		}
 		discard = append(discard, name)
 	}
