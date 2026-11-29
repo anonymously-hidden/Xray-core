@@ -13,8 +13,7 @@ import (
 
 var placeholderAddr = &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0}
 
-// Conn is a session in segments, walWriter and walReader, or in slots,
-// slotWriter and slotReader
+// Conn adapts the selected file transport to an ordered byte stream.
 type Conn struct {
 	ctx     context.Context
 	fail    context.CancelCauseFunc // first transport error wins; nil means ordinary cancellation
@@ -53,14 +52,6 @@ func newConn(ctx context.Context, storage Storage, writePrefix, readPrefix strin
 	c := baseConn(ctx, onClose)
 	c.writer = newWALWriter(c.ctx, storage, writePrefix, p)
 	c.reader = newWALReader(c.ctx, storage, readPrefix, p, discard)
-	return c
-}
-
-func newSlotConn(ctx context.Context, store *driveStorage, write, read slotTable, p params, onClose func()) *Conn {
-	c := baseConn(ctx, onClose)
-	r := &slotReader{slotDirection: slotDirection{c, store, read, p}, ch: make(chan []byte, 2), done: make(chan struct{}), wake: make(chan struct{}, 1)}
-	c.reader, c.writer = r, newSlotWriter(slotDirection{c, store, write, p})
-	go r.run()
 	return c
 }
 
@@ -134,20 +125,23 @@ func (c *Conn) Write(b []byte) (int, error) {
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closing)
+		if s, ok := c.writer.(*rawStream); ok {
+			s.stopWriting()
+		}
 		c.readDeadline.stop()
 		c.writeDeadline.stop()
 		result := make(chan error, 2) // The ordered close and its watchdog can each report once.
 		c.markProgress()
 		go func() { result <- c.closeOrdered() }()
-		for wait := slotStallTimeout; wait > 0; {
+		for wait := rawStallTimeout; wait > 0; {
 			select {
 			case c.closeErr = <-result:
 				return
 			case <-time.After(wait):
 			}
 			last := *c.progress.Load()
-			wait = slotStallTimeout - time.Since(last)
-			if w, ok := c.writer.(*slotWriter); ok {
+			wait = rawStallTimeout - time.Since(last)
+			if w, ok := c.writer.(*rawStream); ok {
 				wait = w.remaining(last)
 			}
 		}
@@ -160,13 +154,11 @@ func (c *Conn) Close() error {
 
 func (c *Conn) closeOrdered() error {
 	defer c.onClose()
-	err := c.writer.Close()
-	if _, slots := c.writer.(*slotWriter); slots {
-		c.reader.wait() // Drain through END, including the final watermark.
-		err = context.Cause(c.ctx)
-	} else {
-		defer c.reader.wait() // WAL polling stops on cancellation.
+	if s, ok := c.writer.(*rawStream); ok {
+		return s.Close()
 	}
+	err := c.writer.Close()
+	defer c.reader.wait()
 	c.fail(nil)
 	return err
 }

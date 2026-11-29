@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"strconv"
@@ -132,20 +131,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		return nil, err
 	}
 	p := paramsForStorage(config, storage)
-	if slots, ok := storage.(*driveStorage); ok {
-		r, id, err := slots.createRing(ctx, session, p)
-		if err != nil {
-			release()
-			return nil, err
-		}
-		announce, _ := json.Marshal(r)
-		err = slots.writeFile(ctx, id, announceName(session, time.Now()), slotMagic, announce, func(desc string) bool { return desc == slotAccepted })
-		if err != nil {
-			release()
-			return nil, err
-		}
-		errors.LogInfo(ctx, "opened session ", session, " in ", len(r.Up.Slots), " slots")
-		return newSlotConn(context.Background(), slots, r.Up, r.Down, p, release), nil
+	if drive, ok := storage.(*driveStorage); ok {
+		return newRawConn(context.Background(), drive, p, session, announceName(session, time.Now()), "", nil, release), nil
 	}
 
 	wal := storage.(Storage)
@@ -267,9 +254,14 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 		l.announcements[listed.Name] = a
 		if handled {
 			l.handled[id] = now
-			if listed.driveID != "" && now.Before(expires) {
-				continue
-			} // Keep the admission receipt available for POST readback.
+			if listed.file != nil {
+				sharedMu.Lock()
+				live := l.storage.sessions[id] > 0
+				sharedMu.Unlock()
+				if live || now.Before(expires) {
+					continue
+				}
+			}
 		}
 		discard = append(discard, name)
 	}
@@ -295,14 +287,24 @@ func (l *Listener) accept(logCtx context.Context, id string, listed Entry, expir
 	l.idle.Delete(id)
 	admit, cancel := context.WithDeadline(l.ctx, expires)
 	defer cancel()
-	if slots, drive := storage.(*driveStorage); drive {
-		var r *ring
-		r, err = slots.readRing(admit, id, listed)
-		if r != nil && admit.Err() == nil && time.Now().Before(expires) {
-			errors.LogInfo(logCtx, "accepted session ", id, " in ", len(r.Down.Slots), " slots")
-			p := l.params
-			p.flushInterval = time.Duration(r.Tick) * time.Millisecond
-			return newSlotConn(l.ctx, slots, r.Down, r.Up, p, release), nil
+	if drive, ok := storage.(*driveStorage); ok {
+		p := l.params
+		f := listed.file
+		suffix, hello := strings.CutPrefix(f.Description, rawProtocol+"/")
+		p.concurrency, _ = strconv.Atoi(suffix)
+		if hello && p.concurrency >= 2 && p.concurrency <= rawMaxBank && f.Size >= 0 && f.Size <= 64<<10 {
+			initial := make([]byte, 0, f.Size)
+			err = drive.readRaw(admit, *f, nil, func(b []byte) error {
+				initial = append(initial, b...)
+				return nil
+			})
+			if err == nil {
+				err = drive.writeFile(admit, f.ID, driveFile{Description: rawAccepted}, []byte{}, nil)
+			}
+			if err == nil && admit.Err() == nil && time.Now().Before(expires) {
+				errors.LogInfo(logCtx, "accepted session ", id)
+				return newRawConn(l.ctx, drive, p, id, sessionsDir+"/"+listed.Name, f.ID, initial, release), nil
+			}
 		}
 	} else if admit.Err() == nil && time.Now().Before(expires) {
 		errors.LogInfo(logCtx, "accepted session ", id)

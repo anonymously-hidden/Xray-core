@@ -6,11 +6,10 @@ import (
 	"sync"
 )
 
-// Under sharedMu, the empty ID counts roots; session IDs count connections or mark exclusive cleanup (-1).
 type storageOwner struct {
 	backend
 	key      string
-	sessions map[string]int
+	sessions map[string]int // Under sharedMu: "" counts roots; -1 claims a session for cleanup.
 }
 
 func (o *storageOwner) hold(id string, delta int) bool {
@@ -37,7 +36,6 @@ func (o *storageOwner) release(id string) error {
 	return nil
 }
 
-// Dial and the listener retain a root until session admission finishes.
 func (o *storageOwner) session(id string) (backend, func(), error) {
 	if !o.hold(id, 1) {
 		return nil, nil, errSessionInUse
@@ -49,10 +47,9 @@ func (o *storageOwner) session(id string) (backend, func(), error) {
 	}), nil
 }
 
-// Keep active sessions on this profile out of another listener's collection.
 func (o *storageOwner) Delete(ctx context.Context, name string) error {
 	if id, stream := strings.CutPrefix(name, streamsDir+"/"); stream {
-		if !o.hold(id, -1) {
+		if !o.hold(id, -1) { // Another listener may still own this session.
 			return errSessionInUse
 		}
 		defer o.release(id)

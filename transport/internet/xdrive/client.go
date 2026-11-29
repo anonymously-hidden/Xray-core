@@ -138,9 +138,8 @@ type progressBody struct {
 }
 
 func (b *progressBody) Read(p []byte) (int, error) {
-	// Short upload reads keep the stall timer meaningful on slow connections.
 	if b.ctx == nil {
-		p = p[:min(len(p), 16<<10)]
+		p = p[:min(len(p), 16<<10)] // Record progress during slow uploads.
 	}
 	n, err := b.Reader.Read(p)
 	if n > 0 {
@@ -154,14 +153,13 @@ func (b *progressBody) Read(p []byte) (int, error) {
 
 func (b *progressBody) Close() error { return b.close() }
 
-// Either lifetime can cancel the dial and handshake. The protocol owns a successful socket.
 func serviceDial[T any](owner context.Context, settings *internet.MemoryStreamConfig, handshake func(context.Context, net.Conn, net.Destination) (T, error)) func(context.Context, string, string) (T, error) {
 	return func(ctx context.Context, network, addr string) (zero T, err error) {
 		if err := owner.Err(); err != nil {
 			return zero, err
 		}
 		ctx, cancel := context.WithCancel(ctx)
-		defer context.AfterFunc(owner, cancel)()
+		defer context.AfterFunc(owner, cancel)() // Both lifetimes cover the handshake.
 		defer cancel()
 		host, err := net.ParseDestination(network + ":" + addr)
 		if err != nil {
@@ -222,8 +220,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 	}
 	t := &serviceTransport{ctx: connCtx, cancel: cancel, plain: plain, h1Hosts: h1Hosts, stall: stall}
 	defer context.AfterFunc(connCtx, t.CloseIdleConnections)
-	// No server offers h3 by ALPN over TCP, so use it only when asked for alone.
-	if !slices.Equal(tlsConfig.NextProtocol, []string{http3.NextProtoH3}) {
+	if !slices.Equal(tlsConfig.NextProtocol, []string{http3.NextProtoH3}) { // Mixed ALPN uses TCP.
 		h2 := &http.HTTP2Config{SendPingTimeout: 1500 * time.Millisecond, PingTimeout: 2500 * time.Millisecond}
 		if config.GetService() == "google-drive" || config.GetService() == "Google Drive" {
 			h2.SendPingTimeout, h2.PingTimeout = 10*time.Second, driveReconnectGrace
@@ -268,15 +265,13 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 				return nil, fmt.Errorf("unexpected UDP connection type %T", conn)
 			}
 
-			// Set SNI before pinning/ECH; ChromeParrot rejects the server-only certificate callback.
 			gotlsConfig := tlsConfig.GetTLSConfig(tls.WithDestination(host))
-			gotlsConfig.GetCertificate = nil
+			gotlsConfig.GetCertificate = nil // ChromeParrot rejects server callbacks.
 			tr := &quic.Transport{Conn: packet.PacketConn, DisableGSO: quicParams.DisableGSO}
 			if !quicParams.DisableChromeParrot {
 				tr.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}
 			}
-			// Some packet connections ignore deadlines: close the socket before joining QUIC's receive loop.
-			closers := common.ChainedClosable{packet.PacketConn, tr}
+			closers := common.ChainedClosable{packet.PacketConn, tr} // Unblock reads before closing QUIC.
 			qconn, err := tr.Dial(ctx, packet.RemoteAddr(), gotlsConfig, cfg)
 			if err != nil {
 				closers.Close()
@@ -307,7 +302,6 @@ func (c *ctxConn) Close() error {
 	return c.closeSocket()
 }
 
-// XMUX leases count both the session and response bodies that are still open.
 type connPool struct {
 	mu     sync.Mutex
 	lanes  []connLane // One pinned manager, or one per Drive media connection.
@@ -322,7 +316,6 @@ type connLane struct {
 	pending atomic.Int64 // Charged until the body closes, including across lease rotation.
 }
 
-// Charge the lane until this request's response body closes, even across lease rotation.
 func (p *connPool) charge(r *http.Request) (*connLane, int64) {
 	if !p.spread {
 		return &p.lanes[0], 0
@@ -352,7 +345,6 @@ func (p *connPool) charge(r *http.Request) (*connLane, int64) {
 	return lane, work
 }
 
-// Positive conns spreads Drive media requests; other backends keep one manager.
 func newConnPool(config *splithttp.XmuxConfig, conns int32, newClient func(context.Context) *http.Client) *connPool {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &connPool{ctx: ctx, Close: cancel, spread: conns > 0, lanes: make([]connLane, max(1, conns))}

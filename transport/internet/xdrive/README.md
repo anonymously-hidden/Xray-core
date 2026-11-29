@@ -1,90 +1,75 @@
 # XDrive
 
-XDrive carries an ordered byte stream in each direction. Google Drive uses the
-`XDRVGET2` media protocol. Both peers must use matching builds and have access
-to the same private Drive folder. Local, URL-template and S3 storage use a
-write-ahead log.
+XDrive carries an ordered byte stream in each direction. Google Drive peers must
+use matching `XDRVRAW1` builds and share a private folder. Local, URL-template,
+and S3 backends use a write-ahead log.
 
 ## Google Drive sessions
 
-The client reserves IDs in one request, creates two small banks of reusable
-files, then publishes a session announcement. At the maximum bank size this is
-**nine creates total**: four slots per direction and one announcement. The
-announcement's description is `XDRVGET2`; its media body contains the two ID
-tables and the base tick in milliseconds. The listener checks that all IDs belong
-to the expected file names in the session folder before accepting. It marks the
-announcement `ACCEPTED:XDRVGET2` and retains it until the announcement expires,
-so a client can confirm a lost create reply without sending application data.
+The client creates **one announcement**. Its description is `XDRVRAW1/<depth>`;
+its media body is the first application write (up to 64 KiB). If no write arrives
+within 250 ms, the client announces with an empty body. The listener reads the
+announced revision, clears the body, and marks the announcement accepted.
 
-During the session, the receiver requests **`files.get?alt=media` directly by
-ID** for sequence `n` at `slots[n % depth]`. It needs no listing or descriptor
-GET to discover application data. Reads for later sequences can overlap a slow
-head; only the head delivers bytes to the stream.
+**Only the server creates data files or deletes files.** Each direction has at
+most four reusable files, named by session, direction, and slot. The server
+creates empty uplink slots for the client to update. A downlink slot is created
+with its first payload. Both peers discover publications and receipts in one
+folder-scoped listing; the server also checks uplink IDs against the ones it created.
 
 | Drive setting | Default | Meaning |
 |---|---:|---|
-| `concurrency` | 4 | Slots per direction, bounded to 2–4. Larger configured values use four slots. |
-| `flushIntervalMs` | 100 ms | Client-announced base tick, bounded to 25–1,000 ms. After the first tick, the writer allows at least 250 ms between ticks to collect short writes within its request budget. |
-| `segmentBytes` | 2 MiB | Maximum payload per tick, up to 2 MiB. A short write need not fill the frame. |
+| `concurrency` | 4 | Slots per direction. The client announces a depth between 2 and 4. |
+| `flushIntervalMs` | 100 ms | Local flush interval, bounded to 25–1,000 ms. Short writes do not wait for a full file. |
+| `segmentBytes` | 2 MiB | Maximum payload per publication, up to 2 MiB. |
 
-The sender publishes data on a writable tick and FIN after its input closes. An
-idle direction sends at most one empty heartbeat every 15 seconds. A full bank
-stops the writer; at most 8 MiB can await acknowledgement per direction. The
-reader starts the successor GET when it sees the expected frame header. A stale
-generation backs off up to two seconds; a local write wakes a waiting reader.
+## Data, recovery, and close
 
-## Media, acknowledgement and recovery
+* **Media is exactly the application payload.** Sequence numbers and read receipts
+  live in Drive descriptions. There is no XDrive frame header, checksum, heartbeat
+  payload, or FIN record.
+* A scoped listing supplies the file ID, size, and `headRevisionId`. The reader
+  downloads that exact revision with `revisions.get?alt=media`. Successors can be
+  fetched concurrently, but bytes are delivered in sequence. If a read stalls
+  for five seconds at the head, it can resume on another connection. Large
+  remaining spans use two byte ranges. A full `200` response to a range request
+  is accepted by skipping the already delivered prefix of the **same revision**.
+* After ordered receipt, one multipart `PATCH` sets `read:<sequence>` and replaces
+  the media with zero bytes. The sender must see that exact receipt and finish its
+  own publication before reusing the slot. A lost create reply is resolved by
+  scoped name lookup; an ambiguous mutation is confirmed rather than replayed.
+* A closing client flushes its writes, waits for their receipts, then marks the
+  announcement closed. If the server initiates close, an announcement property
+  asks the client to drain. **The server deletes the data files, then the
+  announcement last.** The client checks a missing announcement by ID before
+  reporting EOF. The listener also sweeps abandoned sessions by scope.
 
-- A data frame consists of payload blocks of up to 16 KiB. Each has a 64-byte
-  header identifying the protocol, kind, sequence, total payload size, block
-  offset and CRC-32C. Verified blocks can be delivered before the GET finishes.
-  INIT, EMPTY, READ and FIN have a header only. EMPTY for the expected sequence
-  advances the stream; INIT or READ for an older sequence does not.
-- After ordered receipt, one multipart `PATCH` sets the slot description to
-  `READ:n` **and replaces the media body with the 64-byte READ marker**. The sender
-  checks the oldest outstanding slot's description. Only its exact `READ:n` grants
-  credit, and reuse also requires completion of the previous local mutation.
-  There is no separate watermark file or credit polling when nothing is outstanding.
-- An interrupted media GET resumes at the first undelivered block. A head GET
-  with no progress for five seconds can retry on another media connection;
-  large remaining spans use two disjoint ranges. Each returned block must match
-  its generation and offset, even if Drive answers a range with a full `200`.
-- Ambiguous writes are confirmed by readback, never blindly replayed. A covering
-  receipt proves publication. A newer generation of that same slot also proves
-  that its previous clear committed.
-- From the first API call, **each Xray process spaces Drive request starts at least
-  125 ms apart** across profiles, concurrent sessions, and reconnects. Setup, media,
-  control, token refreshes, retries, and cleanup use the same queue. A delete costs
-  at least 200 ms before the next start. Transfers already started can overlap.
-  Discovery polls at most once per second and defaults to two seconds when idle.
-- Drive charges [different quota units by method](https://developers.google.com/workspace/drive/api/guides/quotas):
-  a media GET costs 200 units even when its body is only a marker. Two otherwise
-  idle processes using one account share at most 16 scheduled starts per second.
-  Other users of the quota and backend-specific limits can still cause refusals.
-  A throttled profile honors `Retry-After` and reduces its rate further.
-- A missing head or blocked writer gets at least one minute, or `sessionTtlSeconds`
-  if longer (default five minutes), to see progress from the peer. A local Drive
-  cooldown restarts this allowance when it ends. This is separate from the
-  five-second recovery of a stalled media GET.
-- Graceful close drains through FIN in both directions, including final clears
-  and acknowledgements. The listener sweeps abandoned session files by scope.
+## Request budget
+
+Each process spaces Drive request starts at least **125 ms apart from startup**,
+including setup, discovery, media, OAuth refresh, retries, and cleanup. Deletes
+reserve at least 200 ms before the next start. In-flight calls can overlap. A
+throttled profile honors `Retry-After` and slows further. Drive's
+[per-method quotas](https://developers.google.com/workspace/drive/api/guides/quotas)
+and traffic from other programs also affect the account. Idle peers back off
+directory polling instead of publishing empty data.
 
 ## Drive source budget (physical lines, including comments and blanks)
 
 The target is below 2,000 lines after repository formatting. The inventory counts
-the three implementation files in full and the integration code listed below.
-Ranges are inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
+the three implementation files in full plus their integration code. Ranges are
+inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 659 |
-| `slots.go` | whole file | 491 |
-| `client.go` | whole file | 417 |
-| `conn.go` | 8, 31, 59–65, 67–73, 134–159, 161–172 | 54 |
-| `xdrive.go` | 4, 10, 13, 113–158, 167–171, 177–180, 200–201, 233–288, 290–313, 315–333, 335–376 | 201 |
-| `params.go` | 74–83 | 10 |
+| `drive.go` | whole file | 661 |
+| `client.go` | whole file | 409 |
+| `conn.go` | 8, 30, 58–64, 125–153, 155–164 | 48 |
+| `xdrive.go` | 4, 9–10, 12, 112–145, 154–158, 164–167, 187–188, 220–280, 282–315, 317–335, 337–378 | 205 |
+| `params.go` | 71–81 | 11 |
 | `storage.go` | 10, 20–25, 29–34, 45–78 | 47 |
-| `storage_lease.go` | whole file | 61 |
+| `storage_lease.go` | whole file | 58 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| **Total** | | **1965** |
+| `raw.go` | whole file | 521 |
+| **Total** | | **1985** |

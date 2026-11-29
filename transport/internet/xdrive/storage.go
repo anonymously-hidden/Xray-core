@@ -18,10 +18,10 @@ import (
 var errNotFound = errors.New("object not found")
 
 type Entry struct {
-	Name                      string
-	Inline                    []byte
-	created                   time.Time // optional backend-supplied creation time on the local clock
-	driveID, driveDescription string    // from the same scoped announcement listing
+	Name    string
+	Inline  []byte
+	created time.Time  // optional backend-supplied creation time on the local clock
+	file    *driveFile // Metadata from the same scoped Drive listing.
 }
 
 // Config.Secrets for clients need only create/update/read/list permissions;

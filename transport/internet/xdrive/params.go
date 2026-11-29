@@ -68,16 +68,14 @@ func paramsFromConfig(c *Config) params {
 	return p
 }
 
-// paramsForStorage applies the Drive slot-path defaults only where the storage
-// uses Drive slots and only to fields the config leaves at 0; WAL backends
-// keep the defaults above because their concurrency and flush mean other things
 func paramsForStorage(c *Config, storage backend) params {
-	p := paramsFromConfig(c)
+	p := paramsFromConfig(c) // WAL backends retain the shared defaults.
 	if _, ok := storage.(*driveStorage); ok {
-		p.segmentBytes = capped(c.SegmentBytes, slotMaxFrame, slotMaxFrame)
+		p.segmentBytes = capped(c.SegmentBytes, rawMaxFile, rawMaxFile)
+		p.concurrency = min(rawMaxBank, max(2, p.concurrency))
 		p.flushInterval = min(time.Second, max(25*time.Millisecond, millis(c.FlushIntervalMs, 100*time.Millisecond)))
-		p.minPollInterval = max(time.Second, p.minPollInterval)
-		p.maxPollInterval = max(p.minPollInterval, millis(c.MaxPollIntervalMs, 2*time.Second))
+		p.minPollInterval = max(250*time.Millisecond, p.minPollInterval)
+		p.maxPollInterval = max(time.Second, p.minPollInterval, millis(c.MaxPollIntervalMs, time.Second))
 	}
 	return p
 }
