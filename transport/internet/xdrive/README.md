@@ -28,10 +28,13 @@ metadata, and receipts; the server checks slot IDs against the ones it created.
 * **Media is exactly the application payload.** Sequence numbers and read receipts
   live in Drive descriptions. There is no XDrive frame header, checksum, heartbeat
   payload, or FIN record.
-* On an active connection the reader can fetch the next small publication directly
-  from a known slot. Its HTTP `Content-Type` must be `application/x-xdrive-<sequence>`
-  and the response must contain the **entire** nonempty payload (at most 64 KiB).
-  A stale sequence, partial range, or interrupted response delivers no bytes.
+* On an active connection the reader can fetch the first 64 KiB of the next
+  publication directly from a known slot, regardless of the previous file's size.
+  It checks the sequence in the HTTP `Content-Type`, the total size, and the bytes
+  returned. It delivers a validated prefix in order, before waiting for a listing.
+  If more bytes remain, it matches the slot ID, sequence, media type, and size in
+  Drive metadata and reads the remaining bytes from that revision, starting at the
+  end of the prefix. A stale sequence or an incomplete prefix delivers no bytes.
 * A scoped listing supplies the file ID, size, and `headRevisionId` for the general read path. The reader
   downloads that exact revision with `revisions.get?alt=media`. Successors can be
   fetched concurrently, but bytes are delivered in sequence. If a read stalls
@@ -60,7 +63,7 @@ directory polling instead of publishing empty data.
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The current count is **2,047**; the target is below 2,000 after repository formatting. The inventory counts
+The current count is **2,090** after repository formatting. The inventory counts
 the three implementation files in full plus their integration code. Ranges are
 inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 
@@ -75,5 +78,5 @@ inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 58 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 586 |
-| **Total** | | **2047** |
+| `raw.go` | whole file | 629 |
+| **Total** | | **2090** |
