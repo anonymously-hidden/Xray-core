@@ -27,6 +27,8 @@ const (
 	rawMaxFile      = 2 << 20
 	rawChunk        = 32 << 10
 	rawMaxBank      = 4
+	rawMIME         = "application/x-xdrive-"
+	rawPeekLimit    = 64 << 10
 	rawStallTimeout = time.Minute
 )
 
@@ -72,18 +74,35 @@ func (v *rawView) at(name string) driveFile {
 	return driveFile{}
 }
 
+func (s *rawStream) slot(v *rawView, key string, i int) driveFile {
+	f := v.at(key)
+	if s.server {
+		own := s.owned[i].Load()
+		if own == nil {
+			return driveFile{}
+		}
+		if f.ID != "" && f.ID != *own {
+			s.fail(errDriveScope)
+			return driveFile{}
+		}
+		f.ID = *own
+	}
+	return f
+}
+
 type rawStream struct {
 	*Conn
 	store *driveStorage
 	params
 	session, annName, annID       string
 	server                        bool
-	owned                         [2 * rawMaxBank]string // Each creator records its ID before its worker exits.
+	owned                         [2 * rawMaxBank]atomic.Pointer[string]
+	active                        atomic.Int64 // Local activity enables a bounded lookahead on the ordered slot.
 	annReady, inputStop, lock     chan struct{}
 	stopOnce                      sync.Once
 	input, output                 chan []byte
 	writeDone, readDone, pollDone chan struct{}
-	wake                          *signal.Notifier
+	wake, hint                    *signal.Notifier
 	view                          atomic.Pointer[rawView] // One folder-scoped snapshot covers both directions.
 }
 
@@ -93,7 +112,7 @@ func newRawConn(ctx context.Context, store *driveStorage, p params, session, nam
 		Conn: c, store: store, params: p, session: session, annName: name, annID: id, server: id != "",
 		annReady: make(chan struct{}), inputStop: make(chan struct{}), lock: make(chan struct{}, 1),
 		input: make(chan []byte), output: make(chan []byte, 2), writeDone: make(chan struct{}), readDone: make(chan struct{}), pollDone: make(chan struct{}),
-		wake: signal.NewNotifier(),
+		wake: signal.NewNotifier(), hint: signal.NewNotifier(),
 	}
 	s.view.Store(&rawView{changed: make(chan struct{})})
 	c.reader, c.writer = s, s
@@ -114,7 +133,11 @@ func (s *rawStream) chunks() <-chan []byte  { return s.output }
 func (s *rawStream) wait()                  { <-s.readDone }
 func (s *rawStream) Err() error             { return cmp.Or(context.Cause(s.ctx), io.EOF) }
 func (s *rawStream) removed(driveFile) bool { return !s.server && s.view.Load().gone }
-func (s *rawStream) Wake()                  { s.wake.Signal() }
+func (s *rawStream) Wake() {
+	s.active.Store(time.Now().Add(max(s.eagerWindow, 4*time.Second)).UnixNano())
+	s.hint.Signal()
+}
+
 func (s *rawStream) remaining(t time.Time) time.Duration {
 	return max(rawStallTimeout, s.sessionTTL) - max(0, s.store.sinceCooldown(t))
 }
@@ -124,6 +147,24 @@ func (s *rawStream) poll() {
 	if waitContext(s.ctx, s.annReady) != nil {
 		return
 	}
+	var prep sync.WaitGroup
+	if s.server {
+		for direction := range 2 {
+			prep.Go(func() {
+				for i := range s.concurrency {
+					name := rawName(s.session, direction == 0, i)
+					id, err := s.store.commitFile(s.ctx, "", driveFile{Name: name, Description: "available"}, nil, func(f driveFile) bool { return f.Description != "" })
+					if err != nil {
+						s.fail(err)
+						return
+					}
+					s.owned[direction*s.concurrency+i].Store(&id)
+					s.wake.Signal()
+				}
+			})
+		}
+	}
+	defer prep.Wait()
 	for delay := driveRequestSpacing; s.ctx.Err() == nil; {
 		entries, err := s.store.lookup(s.ctx, sessionPrefix(s.session), true, s.annName)
 		if err != nil {
@@ -273,33 +314,30 @@ func (s *rawStream) write() {
 		}
 		i := int(seq % int64(s.concurrency))
 		if buf.Len() == 0 || bank[i] != nil {
+			if buf.Len() != 0 || stop == nil {
+				s.wake.Signal()
+			}
 			continue
 		}
-		name := rawName(s.session, !s.server, i)
-		key := flatten(name)
-		id := v.at(key).ID
-		create := ""
-		if s.server {
-			id = s.owned[s.concurrency+i]
-			if id == "" {
-				create = name
-			}
-		} else if id == "" {
+		key := flatten(rawName(s.session, !s.server, i))
+		id := s.slot(v, key, s.concurrency+i).ID
+		if id == "" {
+			s.wake.Signal()
 			continue
 		}
 		p := &outstanding{id, key, receipt(seq), make(chan struct{})}
 		bank[i] = p
 		data := bytes.Clone(buf.Next(min(buf.Len(), s.segmentBytes)))
-		meta := driveFile{Name: create, Description: strconv.FormatInt(seq, 10)}
+		label := strconv.FormatInt(seq, 10)
+		meta := driveFile{Description: label, MimeType: rawMIME + label}
 		seq++
 		g.Go(func() error {
 			defer close(p.done)
-			var err error
-			p.id, err = s.store.commitFile(ctx, id, meta, data, func(f driveFile) bool { return f.Description == p.ack })
-			if create != "" {
-				s.owned[s.concurrency+i] = p.id
-			}
+			err := s.store.writeFile(ctx, id, meta, data, func(f driveFile) bool { return f.Description == p.ack })
 			s.Wake()
+			if len(data) > rawPeekLimit {
+				s.wake.Signal()
+			}
 			return err
 		})
 	}
@@ -321,9 +359,9 @@ func (s *rawStream) Close() error {
 	if s.server {
 		ctx, cancel := context.WithTimeout(context.Background(), driveReconnectGrace)
 		defer cancel()
-		for _, id := range s.owned {
-			if id != "" {
-				if cleanup := s.store.deleteID(ctx, id); cleanup != nil {
+		for i := range s.owned {
+			if id := s.owned[i].Load(); id != nil {
+				if cleanup := s.store.deleteID(ctx, *id); cleanup != nil {
 					return cmp.Or(err, cleanup)
 				}
 			}
@@ -359,42 +397,47 @@ func (s *rawStream) read() {
 	jobs := make(chan *rawRead, s.concurrency-1)
 	reads.Go(func() {
 		defer close(jobs)
+		small := true
 		for n := int64(0); ctx.Err() == nil; n++ {
 			i := int(n % int64(s.concurrency))
-			name := rawName(s.session, s.server, i)
-			key := flatten(name)
-			if s.server && n < int64(s.concurrency) {
-				id, err := s.store.commitFile(ctx, "", driveFile{Name: name, Description: "available"}, []byte{}, func(f driveFile) bool { return f.Description != "" })
-				s.owned[i] = id
-				if err != nil {
-					s.fail(err)
-					return
-				}
-				s.Wake()
-			}
-			for {
+			key := flatten(rawName(s.session, s.server, i))
+			label := strconv.FormatInt(n, 10)
+			for ctx.Err() == nil {
 				v := s.view.Load()
-				f := v.at(key)
+				f := s.slot(v, key, i)
 				if v.gone || s.server && v.state == rawClosed {
 					return
 				}
-				if f.Description == strconv.FormatInt(n, 10) && f.ID != "" {
-					if s.server && f.ID != s.owned[i] {
-						s.fail(errDriveScope)
-						return
+				var early []byte
+				if small && f.ID != "" && f.Description != label && time.Now().UnixNano() < s.active.Load() && !s.store.cooling() {
+					start := time.Now()
+					early = s.store.peek(ctx, f.ID, label)
+					if len(early) == 0 {
+						sleepContext(ctx, 350*time.Millisecond-time.Since(start))
+						continue
 					}
+				}
+				if f.ID != "" && (f.Description == label || len(early) > 0) {
+					small = len(early) > 0 || f.Size <= rawPeekLimit
 					j := &rawRead{file: f, seq: n, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{})}
 					if sendUntil(ctx, jobs, j, nil, nil) != nil {
 						return
 					}
 					reads.Go(func() {
 						defer close(j.data)
+						if len(early) > 0 {
+							j.data <- early
+							return
+						}
 						j.err = s.store.readRaw(ctx, f, j.head, func(b []byte) error { return sendUntil(ctx, j.data, b, nil, nil) })
 					})
 					break
 				}
-				if waitContext(ctx, v.changed) != nil {
+				select {
+				case <-ctx.Done():
 					return
+				case <-v.changed:
+				case <-s.hint.Wait():
 				}
 			}
 		}
@@ -424,9 +467,41 @@ func (s *rawStream) read() {
 			err := s.store.writeFile(s.ctx, j.file.ID, driveFile{Description: receipt(j.seq)}, []byte{}, covered)
 			s.failOn(err)
 			s.Wake()
+			if j.file.Size > rawPeekLimit {
+				s.wake.Signal()
+			}
 			return err
 		})
 	}
+}
+
+// The MIME type and body are from one HTTP response. An old or partial representation is a miss.
+func (s *driveStorage) peek(ctx context.Context, id, label string) (data []byte) {
+	if !driveIDPattern.MatchString(id) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	r := mediaRead{size: rawPeekLimit, byteRange: "bytes=0-65535", consume: func(resp *http.Response) error {
+		size := resp.ContentLength
+		whole := resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Range") == "" || resp.StatusCode == http.StatusPartialContent && resp.Header.Get("Content-Range") == fmt.Sprintf("bytes 0-%d/%d", size-1, size)
+		if whole && resp.Header.Get("Content-Type") == rawMIME+label && size > 0 && size <= rawPeekLimit {
+			b, err := readAdapterBody(resp.Body, size)
+			if err == nil && int64(len(b)) == size {
+				data = b
+			}
+		}
+		return nil
+	}}
+	s.request(context.WithValue(ctx, mediaReadKey{}, &r), mediaLane, http.MethodGet, filesURL+"/"+id+"?alt=media&supportsAllDrives=true", "", nil, 0, nil)
+	return data
+}
+
+type rawBuffer []byte
+
+func (b *rawBuffer) collect(p []byte) error {
+	*b = append(*b, p...)
+	return nil
 }
 
 func (s *driveStorage) readRaw(ctx context.Context, f driveFile, head <-chan struct{}, emit func([]byte) error) error {
@@ -500,22 +575,12 @@ func (s *driveStorage) readRaw(ctx context.Context, f driveFile, head <-chan str
 		return resume(ctx, pos, size, read, emit)
 	}
 	mid := pos + (size-pos)/2
-	var tail [][]byte
+	var tail rawBuffer
 	g, ctx := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		return resume(ctx, mid, size, read, func(b []byte) error {
-			tail = append(tail, b)
-			return nil
-		})
-	})
+	g.Go(func() error { return resume(ctx, mid, size, read, tail.collect) })
 	g.Go(func() error { return resume(ctx, pos, mid, read, emit) })
 	if err := g.Wait(); err != nil {
 		return err
 	}
-	for _, b := range tail {
-		if err := emit(b); err != nil {
-			return err
-		}
-	}
-	return nil
+	return emit(tail)
 }

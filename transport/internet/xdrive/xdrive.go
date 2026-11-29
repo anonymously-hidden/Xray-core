@@ -293,11 +293,8 @@ func (l *Listener) accept(logCtx context.Context, id string, listed Entry, expir
 		suffix, hello := strings.CutPrefix(f.Description, rawProtocol+"/")
 		p.concurrency, _ = strconv.Atoi(suffix)
 		if hello && p.concurrency >= 2 && p.concurrency <= rawMaxBank && f.Size >= 0 && f.Size <= 64<<10 {
-			initial := make([]byte, 0, f.Size)
-			err = drive.readRaw(admit, *f, nil, func(b []byte) error {
-				initial = append(initial, b...)
-				return nil
-			})
+			initial := make(rawBuffer, 0, f.Size)
+			err = drive.readRaw(admit, *f, nil, initial.collect)
 			if err == nil {
 				err = drive.writeFile(admit, f.ID, driveFile{Description: rawAccepted}, []byte{}, nil)
 			}

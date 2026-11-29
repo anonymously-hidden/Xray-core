@@ -12,10 +12,10 @@ within 250 ms, the client announces with an empty body. The listener reads the
 announced revision, clears the body, and marks the announcement accepted.
 
 **Only the server creates data files or deletes files.** Each direction has at
-most four reusable files, named by session, direction, and slot. The server
-creates empty uplink slots for the client to update. A downlink slot is created
-with its first payload. Both peers discover publications and receipts in one
-folder-scoped listing; the server also checks uplink IDs against the ones it created.
+most four reusable files, named by session, direction, and slot. After admission
+the server prepares empty slots in both directions so the first reply on a slot
+can update an existing file. Folder-scoped listings supply slot IDs, publication
+metadata, and receipts; the server checks slot IDs against the ones it created.
 
 | Drive setting | Default | Meaning |
 |---|---:|---|
@@ -28,7 +28,11 @@ folder-scoped listing; the server also checks uplink IDs against the ones it cre
 * **Media is exactly the application payload.** Sequence numbers and read receipts
   live in Drive descriptions. There is no XDrive frame header, checksum, heartbeat
   payload, or FIN record.
-* A scoped listing supplies the file ID, size, and `headRevisionId`. The reader
+* On an active connection the reader can fetch the next small publication directly
+  from a known slot. Its HTTP `Content-Type` must be `application/x-xdrive-<sequence>`
+  and the response must contain the **entire** nonempty payload (at most 64 KiB).
+  A stale sequence, partial range, or interrupted response delivers no bytes.
+* A scoped listing supplies the file ID, size, and `headRevisionId` for the general read path. The reader
   downloads that exact revision with `revisions.get?alt=media`. Successors can be
   fetched concurrently, but bytes are delivered in sequence. If a read stalls
   for five seconds at the head, it can resume on another connection. Large
@@ -56,7 +60,7 @@ directory polling instead of publishing empty data.
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The target is below 2,000 lines after repository formatting. The inventory counts
+The current count is **2,047**; the target is below 2,000 after repository formatting. The inventory counts
 the three implementation files in full plus their integration code. Ranges are
 inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 
@@ -65,11 +69,11 @@ inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `drive.go` | whole file | 661 |
 | `client.go` | whole file | 409 |
 | `conn.go` | 8, 30, 58–64, 125–153, 155–164 | 48 |
-| `xdrive.go` | 4, 9–10, 12, 112–145, 154–158, 164–167, 187–188, 220–280, 282–315, 317–335, 337–378 | 205 |
+| `xdrive.go` | 4, 9–10, 12, 112–145, 154–158, 164–167, 187–188, 220–280, 282–312, 314–332, 334–375 | 202 |
 | `params.go` | 71–81 | 11 |
 | `storage.go` | 10, 20–25, 29–34, 45–78 | 47 |
 | `storage_lease.go` | whole file | 58 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 521 |
-| **Total** | | **1985** |
+| `raw.go` | whole file | 586 |
+| **Total** | | **2047** |

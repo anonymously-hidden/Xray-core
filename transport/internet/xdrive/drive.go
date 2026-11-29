@@ -284,12 +284,12 @@ func (s *driveStorage) pace(ctx context.Context, interval time.Duration) error {
 	}
 }
 
-func multipartBody(metadata, data []byte) ([]byte, string) {
+func multipartBody(metadata, data []byte, mediaType string) ([]byte, string) {
 	for {
 		boundary := rand.Text()
 		body := slices.Concat(
 			[]byte("--"+boundary+"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"), metadata,
-			[]byte("\r\n--"+boundary+"\r\nContent-Type: application/octet-stream\r\n\r\n"),
+			[]byte("\r\n--"+boundary+"\r\nContent-Type: "+mediaType+"\r\n\r\n"),
 			data, []byte("\r\n--"+boundary+"--\r\n"),
 		)
 		if bytes.Count(body, []byte(boundary)) == 3 { // No collision in metadata, media, or across a tag.
@@ -477,7 +477,7 @@ func (s *driveStorage) commitFile(ctx context.Context, id string, f driveFile, p
 		if len(payload) > 0 {
 			lane = mediaLane
 		} // Tiny clears do not queue behind bulk uploads.
-		md, typ = multipartBody(md, payload)
+		md, typ = multipartBody(md, payload, cmp.Or(f.MimeType, "application/octet-stream"))
 	}
 	data, err := s.request(ctx, lane, method, target, typ, md, 4096, nil)
 	var reply driveFile
