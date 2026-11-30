@@ -28,7 +28,8 @@ const (
 	rawSetupDone    = "xdriveSetupDone"
 	rawTick         = 100 * time.Millisecond
 	rawSlots        = 100
-	rawWindowReads  = 10
+	rawWindowReads  = 3
+	rawReadStagger  = 150 * time.Millisecond
 	rawMinFile      = 512 << 10
 	rawMaxFile      = 2 << 20
 	rawReserve      = 4
@@ -582,12 +583,12 @@ func (f *driveFile) generation() (int64, bool) {
 type rawWindowJob struct {
 	*rawSlot
 	*receiveWindow
-	seq    int64
-	head   chan struct{}
-	body   []byte // Only the GET worker writes, and never rewrites a published prefix.
-	prefix []byte
-	done   bool
-	err    error
+	seq           int64
+	head, started chan struct{}
+	body          []byte // Only the GET worker writes, and never rewrites a published prefix.
+	prefix        []byte
+	done          bool
+	err           error
 }
 
 // One wakeup is enough: the ordered reader takes a fresh snapshot on promotion
@@ -607,7 +608,7 @@ func (j *rawWindowJob) publish(n int) {
 	}
 }
 
-// The ordered reader owns the ten-slot window and the transition to ACK. A
+// The ordered reader owns the three-slot window and the transition to ACK. A
 // look-ahead worker stops reading as soon as its own generation is complete.
 func (s *rawStream) readWindow(ctx context.Context) {
 	defer close(s.readDone)
@@ -622,11 +623,14 @@ func (s *rawStream) readWindow(ctx context.Context) {
 
 	w := &receiveWindow{Notifier: signal.NewNotifier(), through: -1}
 	var jobs [rawWindowReads]*rawWindowJob
+	var last *rawWindowJob
 	start := func(seq int64) *rawWindowJob {
 		slot := s.slot(s.local.peer(), seq)
-		j := &rawWindowJob{seq: seq, rawSlot: slot, receiveWindow: w, head: make(chan struct{})}
+		j := &rawWindowJob{seq: seq, rawSlot: slot, receiveWindow: w, head: make(chan struct{}), started: make(chan struct{})}
+		previous := last
+		last = j
 		reads.Go(func() {
-			err := s.readWindowSlot(ctx, j)
+			err := s.readWindowSlot(ctx, j, previous)
 			w.Lock()
 			j.done, j.err = true, err
 			if err == nil {
@@ -714,7 +718,7 @@ func (s *rawStream) deliverHead(ctx context.Context, job *rawWindowJob) error {
 	return ctx.Err()
 }
 
-func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob) error {
+func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindowJob) error {
 	number := strconv.FormatInt(job.seq, 10)
 	label := "seq:" + number
 	ctx = traceDrive(ctx, job.key, label, "window_get")
@@ -724,6 +728,22 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob) error
 			return err
 		}
 	}
+	// Phase only the first attempt. A missing predecessor ID cannot hold a
+	// known successor, and promotion ends the wait even after a window slide.
+	if previous != nil && !isClosedChan(job.head) {
+		if previous.known() != "" {
+			if err := waitContext(ctx, previous.started); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-job.head:
+		case <-time.After(rawReadStagger):
+		}
+	}
+	close(job.started)
 	var complete, reportedStale bool
 	var failingSince time.Time
 	prefix := rawMIME + "data-" + number + "-"

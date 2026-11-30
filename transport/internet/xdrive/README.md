@@ -14,13 +14,13 @@ the other 199 files with 100–1,000 bytes of random padding and a `read:` tag
 for the preceding lap. Closing an unused client connection creates no files.
 
 The server lists on a 100 ms clock for a tagged uplink slot zero. The same
-discovery response supplies the visible file IDs in both initial ten-slot
+discovery response supplies the visible file IDs in both initial three-slot
 windows. The server can read slot zero and write to known downlink slots
 without waiting for a session listing or the rest of the bank. Each client
 create supplies its own file ID. If the first discovery missed a slot, later
 discovery replies can fill either initial window even after uplink zero has
 been acknowledged. Session listings also supply IDs, including those beyond
-the first ten. There is no announcement, readiness timer or heartbeat.
+the first three. There is no announcement, readiness timer or heartbeat.
 
 ## Publications, delivery and receipts
 
@@ -38,13 +38,17 @@ idle tick publishes nothing. For example, 580 bytes at sequence
 101 use `application/x-xdrive-data-101-580`. The body has no XDrive header,
 CRC or FIN; the description contains no payload.
 
-Both peers continuously GET the ten current inbound slots by ID. Each slot
+Both peers continuously GET the three current inbound slots by ID. With all
+three IDs known, the head can start immediately and the following files become
+eligible at 150 ms intervals. A new tail also waits 150 ms after it joins the
+window and its known predecessor becomes eligible. Promotion ends this wait;
+a missing predecessor ID does not block an identified successor. Each slot
 has one GET in flight at most. A stale MIME tag goes straight back through
 request admission; it does not wait for the body, a timer or another LIST.
 A completed slot stops issuing GETs even if an earlier slot is missing. As
 each contiguous publication reaches the ordered output, its place in the
 window goes immediately to the next sequence. For example, consuming slots
-0–4 moves the window from 0–9 to 5–14 without waiting for slots 5–9 or ACKs.
+0 and 1 moves the window from 0–2 to 2–4 without waiting for slot 2 or ACKs.
 
 The reader checks the expected generation and size, HTTP status, framing and
 encoding. A framed prefix stays buffered until its slot reaches the ordered
@@ -85,7 +89,11 @@ window. `sessionTtlSeconds` applies to admission and abandoned-session sweeps.
 Healthy requests start as soon as capacity and an OAuth token are available.
 Window GETs and publications use separate permits on the same media connections;
 the ordered head retains reserved capacity. Drive quota responses pause requests
-for that profile, honor `Retry-After` and space starts during recovery. A failed
+for that profile, honor `Retry-After` and space starts during recovery. While
+starts are paced, the ordered head, lookahead reads, metadata reads (including
+LIST), publications, and metadata writes (including ACKs) each queue one turn
+at the shared gate. A slow response holds its HTTP permit but releases its turn
+at dispatch, so a backlog of writes cannot take all the upcoming starts. A failed
 dial can retry a write; a lost write response still requires confirmation.
 The window continues reading while idle, so account traffic also depends on
 GET duration, active sessions and
@@ -113,12 +121,12 @@ events contain sizes and metadata, not application bytes, credentials or file ID
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **2,423** physical lines. Ranges are inclusive
+The formatted inventory counts **2,497** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 752 |
+| `drive.go` | whole file | 806 |
 | `client.go` | whole file | 414 |
 | `conn.go` | 7–8, 30, 58–64, 125–153, 155–161, 192–196, 198–233 | 87 |
 | `xdrive.go` | 4, 9, 12, 112–145, 154–158, 164–166, 168–171, 190–192, 201–228, 230–306, 308–326, 328–369, 375–382 | 226 |
@@ -127,5 +135,5 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 55 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 818 |
-| **Total** | | **2423** |
+| `raw.go` | whole file | 838 |
+| **Total** | | **2497** |

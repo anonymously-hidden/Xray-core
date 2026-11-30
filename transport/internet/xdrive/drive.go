@@ -62,6 +62,17 @@ const (
 	laneCount
 )
 
+// Mutations use their existing lane as their recovery class. Reads that can
+// unblock the ordered window get separate turns at the same pacing gate.
+const (
+	metadataReadTurn = laneCount + iota
+	windowReadTurn
+	headReadTurn
+	recoveryClassCount
+)
+
+type recoveryTurns [recoveryClassCount]chan struct{}
+
 type driveStorage struct {
 	*driveShared
 	clients [laneCount]*http.Client
@@ -80,6 +91,7 @@ type driveShared struct {
 	coolUntil                time.Time
 	coolDelay                time.Duration
 	nextStart                time.Time // Spaced starts only while recovering from quota pressure.
+	recovery                 atomic.Pointer[recoveryTurns]
 	tokenLock                chan struct{}
 }
 
@@ -260,6 +272,13 @@ func (s *driveStorage) delayRequests(h http.Header) {
 		errors.LogDebug(context.Background(), "xdrive quota pause ", max(delay, retry), "; request spacing ", s.coolDelay/40)
 	}
 	s.coolUntil = now.Add(max(delay, retry))
+	if s.recovery.Load() == nil {
+		turns := new(recoveryTurns)
+		for i := range turns {
+			turns[i] = make(chan struct{}, 1)
+		}
+		s.recovery.Store(turns)
+	}
 }
 
 func (s *driveStorage) pressure(now time.Time) time.Duration {
@@ -272,7 +291,11 @@ func (s *driveStorage) startDelay(now time.Time) time.Duration {
 	if delay := max(s.coolUntil.Sub(now), s.nextStart.Sub(now)); delay > 0 {
 		return delay
 	}
-	s.nextStart = now.Add(s.pressure(now) / 40)
+	spacing := s.pressure(now) / 40
+	s.nextStart = now.Add(spacing)
+	if spacing == 0 && s.recovery.Load() != nil {
+		s.recovery.Store(nil)
+	}
 	return 0
 }
 
@@ -359,24 +382,57 @@ func traceDrive(ctx context.Context, slot, publication, op string) context.Conte
 	return context.WithValue(ctx, driveTraceKey{}, driveTrace{slot, publication, op})
 }
 
+// Only one waiter per class can reach admit during recovery. Taking its turn
+// before the HTTP permit leaves room for other classes sharing that permit pool.
+func (s *driveStorage) startPermits(ctx context.Context, lane driveLane, read bool, stream *mediaRead) (permit, turn chan struct{}, err error) {
+	for ctx.Err() == nil {
+		permit, turn = s.permits[lane], nil
+		class := lane
+		var promote <-chan struct{}
+		switch {
+		case stream != nil && isClosedChan(stream.head):
+			permit, class = s.headMedia, headReadTurn
+		case stream != nil:
+			permit, class, promote = s.windowGets, windowReadTurn, stream.head
+		case read && lane == metadataLane:
+			class = metadataReadTurn
+		}
+		turns := s.recovery.Load()
+		if turns != nil {
+			turn = turns[class]
+			if sendUntil(ctx, turn, struct{}{}, promote, nil) != nil {
+				continue
+			}
+		}
+		if sendUntil(ctx, permit, struct{}{}, promote, nil) == nil {
+			if turns == s.recovery.Load() {
+				return permit, turn, nil
+			}
+			<-permit // Recovery changed while this request waited for HTTP capacity.
+		}
+		if turn != nil {
+			<-turn
+		}
+	}
+	return nil, nil, ctx.Err()
+}
+
 func (s *driveStorage) request(ctx context.Context, lane driveLane, method, target, contentType string, body net.Buffers, limit int64, clock *driveClock) (data []byte, err error) {
 	read := method == http.MethodGet
 	stream, _ := ctx.Value(mediaReadKey{}).(*mediaRead)
-	var head <-chan struct{}
-	permits := s.permits[lane]
-	if stream != nil {
-		permits, head = s.windowGets, stream.head
-	}
 	unauthorized := 0
 	dispatched := false
 	trace, tracing := ctx.Value(driveTraceKey{}).(driveTrace)
 	if read && (trace.op == "upload" || trace.op == "receipt" || trace.op == "setup") {
 		trace.op = "confirm"
 	}
-	send := func(queued time.Time, attempt int) (retry bool, sendErr error) {
-		defer func() { <-permits }()
+	send := func(queued time.Time, attempt int, permit, turn chan struct{}) (retry bool, sendErr error) {
+		defer func() { <-permit }()
 		dispatched = false
 		token, err := s.admit(ctx)
+		if turn != nil {
+			<-turn // The next start can queue while this HTTP response is in flight.
+		}
 		if err != nil {
 			if tracing {
 				driveEvent(ctx, trace.slot, trace.publication, "admit_failed", " op=", trace.op, " attempt=", attempt, " admit=", time.Since(queued))
@@ -462,13 +518,11 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 	}
 	for attempt := 1; ; attempt++ {
 		queued := time.Now()
-		for isClosedChan(head) || sendUntil(ctx, permits, struct{}{}, head, nil) != nil {
-			if err := ctx.Err(); err != nil {
-				return data, err
-			}
-			permits, head = s.headMedia, nil // Promotion also moves waiters out of the ordinary queue.
+		permit, turn, err := s.startPermits(ctx, lane, read, stream)
+		if err != nil {
+			return data, err
 		}
-		retry, err := send(queued, attempt)
+		retry, err := send(queued, attempt, permit, turn)
 		if stream != nil && errors.Cause(err) == errStalled {
 			stream.stalled = stream.lane
 			return nil, err // Resume from the first undelivered byte on another connection.
