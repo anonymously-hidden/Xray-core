@@ -295,6 +295,7 @@ func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
 	tick := time.NewTicker(rawTick)
 	defer tick.Stop()
 	for l.ctx.Err() == nil {
+		start := time.Now()
 		entries, err := drive.List(l.ctx, sessionsDir) // Lists the first uplink data slots.
 		if err != nil && !isAuthError(err) {
 			errors.LogWarningInner(logCtx, err, "failed to discover Drive sessions")
@@ -313,6 +314,7 @@ func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
 			if err == nil {
 				l.idle.Delete(id)
 				l.handled[id] = now
+				driveEvent(logCtx, f.Name, f.Description, "discovered", " bytes=", f.Size, " list_elapsed=", now.Sub(start))
 				errors.LogInfo(logCtx, "accepted session ", id)
 				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, f, release))
 			}

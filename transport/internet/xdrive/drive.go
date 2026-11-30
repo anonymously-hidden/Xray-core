@@ -21,6 +21,7 @@ import (
 
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sync/errgroup"
 )
@@ -349,16 +350,42 @@ var (
 
 type driveClock struct{ served, observed time.Time } // Drive and local times at header arrival.
 
+type (
+	driveTraceKey struct{}
+	driveTrace    struct{ slot, publication, op string }
+)
+
+func driveEvent(ctx context.Context, slot, publication, stage string, fields ...any) {
+	if log.GetSeverity() >= log.Severity_Debug {
+		msg := []any{"xdrive timing slot=", slot, " pub=", publication, " stage=", stage, " at=", time.Now().UTC().Format(time.RFC3339Nano)}
+		errors.LogDebug(ctx, append(msg, fields...)...)
+	}
+}
+
+func traceDrive(ctx context.Context, slot, publication, op string) context.Context {
+	if log.GetSeverity() < log.Severity_Debug {
+		return ctx
+	}
+	return context.WithValue(ctx, driveTraceKey{}, driveTrace{slot, publication, op})
+}
+
 func (s *driveStorage) request(ctx context.Context, lane driveLane, method, target, contentType string, body []byte, limit int64, clock *driveClock) (data []byte, err error) {
 	read := method == http.MethodGet
 	stream, _ := ctx.Value(mediaReadKey{}).(*mediaRead)
 	head, _ := ctx.Value(mediaHeadKey{}).(<-chan struct{})
 	permits := s.permits[lane]
 	unauthorized := 0
-	send := func() (bool, error) {
+	trace, tracing := ctx.Value(driveTraceKey{}).(driveTrace)
+	if read && (trace.op == "upload" || trace.op == "receipt" || trace.op == "setup") {
+		trace.op = "confirm"
+	}
+	send := func(queued time.Time, attempt int) (retry bool, sendErr error) {
 		defer func() { <-permits }()
 		token, err := s.admit(ctx)
 		if err != nil {
+			if tracing {
+				driveEvent(ctx, trace.slot, trace.publication, "admit_failed", " op=", trace.op, " attempt=", attempt, " admit=", time.Since(queued))
+			}
 			_, retry := err.(tokenRetry) // No file request has been sent yet.
 			return retry, err
 		}
@@ -374,7 +401,22 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			req.Header.Set("Content-Type", contentType)
 		}
 		req.GetBody = nil // Reads have no body; never let the transport rewind an upload.
+		dispatch := time.Now()
 		resp, err := s.clients[lane].Do(req)
+		if tracing {
+			returned := time.Now()
+			status := 0
+			if resp != nil {
+				status = resp.StatusCode
+			}
+			defer func() {
+				if trace.op != "list" && trace.op != "setup" || sendErr != nil || time.Since(queued) >= time.Second {
+					driveEvent(ctx, trace.slot, trace.publication, "http", " op=", trace.op, " method=", method, " attempt=", attempt,
+						" status=", status, " admit=", dispatch.Sub(queued), " headers=", returned.Sub(dispatch),
+						" consume=", time.Since(returned), " range=", req.Header.Get("Range"), " ok=", sendErr == nil)
+				}
+			}()
+		}
 		if err != nil {
 			return read && errors.Cause(err) != errSessionClosed, err
 		}
@@ -413,13 +455,14 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 		return read && retryableStatus(status), cmp.Or(driveStatusErrs[status], err)
 	}
 	for attempt := 1; ; attempt++ {
+		queued := time.Now()
 		for isClosedChan(head) || sendUntil(ctx, permits, struct{}{}, head, nil) != nil {
 			if err := ctx.Err(); err != nil {
 				return data, err
 			}
 			permits, head = s.headMedia, nil // Promotion also moves waiters out of the ordinary queue.
 		}
-		retry, err := send()
+		retry, err := send(queued, attempt)
 		if stream != nil && errors.Cause(err) == errStalled {
 			stream.stalled = stream.lane
 			return nil, err // Resume from the first undelivered byte on another connection.

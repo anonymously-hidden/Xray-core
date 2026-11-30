@@ -39,16 +39,19 @@ the media. Receipt writes run independently of the four read-ahead slots, so
 slow acknowledgements do not block ordered delivery. Reusing a file still
 requires its exact receipt and a completed upload.
 
-Both data and heartbeat receipts feed the sender's clock. The segment limit
+Both data and heartbeat receipts adjust the segment size. The limit
 starts at 512 KiB, grows in 128 KiB steps up to 2 MiB for receipts within one
-second, and halves (down to 512 KiB) for receipts over two seconds. If a
-publication has been outstanding for four seconds with no receipt for it or
-any later sequence, new uploads pause. A later receipt proves the peer has
-read through that sequence in order; it does not free earlier files for reuse.
-Debug logs identify when this pause starts and ends. A newly confirmed upload
-that overtakes an unconfirmed predecessor holds the sender for 300 ms. Repeated
-listings of the same gap and late receipt writes do not extend the hold. Missed
-ticks are not replayed as a burst.
+second, and halves (down to 512 KiB) for receipts over two seconds. A later
+receipt proves the peer has read through that sequence in order; it does not
+free earlier files for reuse.
+
+Queued data can use the next safe slot on every 100 ms tick, regardless of
+receipt age or the completion order of earlier uploads. When four or more
+publications are still beyond the highest observed receipt, idle heartbeats
+yield and data flushes use at most 512 KiB. Idle ticks also leave the last
+four free slots for data. These rules add no timer to the data path. The
+100-slot bank bounds outstanding work; after a full lap the next file must be
+safe to reuse. The reader still delivers bytes in order.
 
 On close, each peer drains application data, waits for receipts and bank setup,
 then sets its own close property on uplink slot zero. There is no media FIN.
@@ -66,22 +69,43 @@ Drive quota backoff can delay a scheduled operation. A throttled profile honors
 [per-method quotas](https://developers.google.com/workspace/drive/api/guides/quotas)
 and traffic from other programs also affect the account.
 
+## Reading the timing logs
+
+Set `log.loglevel` to `debug` on both peers and filter for `xdrive timing`.
+Match `slot=` (session, `c2s` or `s2c`, and slot) **and** `pub=` (kind and
+sequence); slot names repeat after 100 publications. `at=` is UTC. Durations
+use the local monotonic clock; comparing timestamps across peers also depends
+on their clock alignment.
+
+| Stage | What it measures |
+|---|---|
+| `send_wait`, `scheduled` | Time waiting for this flush (`ready_wait`), segment size limit, and pending/unread counts. A long wait reports whether the ring is full, the next slot exists, or Drive quota cooldown is active. |
+| `http`, `upload_done` | For each upload, revision GET or receipt attempt: `admit` is local permit/pacing/token wait, `headers` is HTTP dispatch to response headers (or failure), and `consume` is response processing including body transfer. `upload_done` includes retries and ambiguous-write confirmation. |
+| `discovered`, `listed`, `sequence_wait` | When the server discovered slot zero or the receiver's session listing first showed a changed revision, how long the lookup took, and which missing sequence held up the ordered reader. |
+| `read_start`, `revision_chunk`, `first_output` | Time waiting for the expected sequence and read-ahead capacity; first validated chunk of each attempted span, including its offset; and first data handed to the ordered connection output. Heartbeats have no application output. |
+| `receipt_start`, `receipt_done`, `receipt_seen` | When ordered consumption allowed the receipt write, when it finished locally, and when the sender observed the exact receipt in a listing. `since_schedule` is the full sender-side feedback time. |
+
+Failed HTTP admissions are tagged `admit_failed`. Successful session-list and
+initial-padding HTTP attempts are logged individually only when they take at
+least a second. Timing records contain sizes and metadata, not application
+payloads, OAuth credentials, or Drive file IDs.
+
 ## Drive source budget (physical lines, including comments and blanks)
 
-The current count is **2,097** after repository formatting. The inventory counts
+The current count is **2,192** after repository formatting. The inventory counts
 the three implementation files in full plus their integration code. Ranges are
 inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 651 |
+| `drive.go` | whole file | 694 |
 | `client.go` | whole file | 409 |
 | `conn.go` | 8, 30, 58–64, 125–153, 155–164 | 48 |
-| `xdrive.go` | 4, 9, 12, 112–145, 154–158, 164–167, 186–188, 197–222, 224–276, 278–292, 294–325, 327–345, 347–388 | 236 |
+| `xdrive.go` | 4, 9, 12, 112–145, 154–158, 164–167, 186–188, 197–222, 224–276, 278–292, 294–327, 329–347, 349–390 | 238 |
 | `params.go` |  | 0 |
 | `storage.go` | 10, 20–25, 29–34, 45–78 | 47 |
 | `storage_lease.go` | whole file | 58 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 623 |
-| **Total** | | **2097** |
+| `raw.go` | whole file | 673 |
+| **Total** | | **2192** |

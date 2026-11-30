@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -62,6 +63,7 @@ func (c *Conn) failOn(err error) {
 
 type rawView struct {
 	files       map[string]Entry
+	listed      time.Time // Local completion of the session lookup, before any anchor check.
 	ended, gone bool
 	changed     chan struct{} // Closed when this snapshot is superseded.
 }
@@ -147,13 +149,29 @@ func (s *rawStream) poll() {
 	tick := time.NewTicker(rawTick)
 	defer tick.Stop()
 	key := flatten(rawName(s.session, true, 0))
+	listCtx := traceDrive(s.ctx, sessionPrefix(s.session), "", "list")
 	for s.ctx.Err() == nil {
-		entries, err := s.store.lookup(s.ctx, sessionPrefix(s.session), false)
+		start := time.Now()
+		entries, err := s.store.lookup(listCtx, sessionPrefix(s.session), false)
 		if err != nil {
 			s.fail(err)
 			return
 		}
-		v := &rawView{files: entries, changed: make(chan struct{})}
+		v := &rawView{files: entries, listed: time.Now(), changed: make(chan struct{})}
+		if log.GetSeverity() >= log.Severity_Debug {
+			previous := s.view.Load()
+			for name, entry := range entries {
+				f := entry.file
+				if f.Revision == "" || f.Revision == previous.at(name).Revision {
+					continue
+				}
+				kind, number, _ := strings.Cut(f.Description, ":")
+				seq, err := strconv.ParseInt(number, 10, 64)
+				if (kind == "data" || kind == "heartbeat") && err == nil && seq >= 0 && name == flatten(rawName(s.session, s.server, int(seq%rawSlots))) {
+					driveEvent(s.ctx, name, f.Description, "listed", " bytes=", f.Size, " list_elapsed=", v.listed.Sub(start))
+				}
+			}
+		}
 		if id := s.anchor(); id != "" {
 			f := v.at(key)
 			if f.ID == "" { // A list can lag a write or omit a closing slot.
@@ -217,7 +235,7 @@ func (s *rawStream) prepare(ctx context.Context) error {
 	for i := 1; i < rawSlots && ctx.Err() == nil; i++ {
 		g.Go(func() error {
 			f := driveFile{Name: rawName(s.session, !s.server, i), Description: receipt(int64(i - rawSlots))}
-			id, err := s.store.commitFile(ctx, "", f, padding(), nil)
+			id, err := s.store.commitFile(traceDrive(ctx, flatten(f.Name), f.Description, "setup"), "", f, padding(), nil)
 			if err == nil {
 				s.owned[i].Store(&id)
 			}
@@ -231,51 +249,35 @@ type outstanding struct {
 	id, name, label, ack string
 	sent, acknowledged   time.Time
 	done                 chan struct{}
-	published            bool // Latched on the first proof from the upload or the listing.
 }
 
 type rawWindow struct {
-	pending      []*outstanding // In sequence order, including heartbeats.
-	limit        int
-	resume       time.Time
-	oldestUnread *outstanding
-	receiptPause time.Time
+	pending []*outstanding // In sequence order, including heartbeats.
+	limit   int
+	unread  int // Publications beyond the highest observed ordered receipt.
 }
 
-func (w *rawWindow) observe(v *rawView, now time.Time) (int, error) {
-	var laterRead, newUpload bool
-	w.oldestUnread = nil
-	for i := len(w.pending) - 1; i >= 0; i-- {
-		p := w.pending[i]
+func (w *rawWindow) observe(ctx context.Context, v *rawView, now time.Time) (int, error) {
+	count := 0
+	var latency time.Duration
+	w.unread = len(w.pending)
+	for i, p := range w.pending {
 		f := v.at(p.name)
 		if f.ID != "" && f.ID != p.id {
 			return 0, errDriveScope
 		}
 		if p.acknowledged.IsZero() && f.Description == p.ack {
 			p.acknowledged = now
+			driveEvent(ctx, p.name, p.label, "receipt_seen", " since_schedule=", now.Sub(p.sent), " snapshot_age=", now.Sub(v.listed))
 		}
-		// A later read proves ordered consumption, even if earlier PATCH replies are late.
-		laterRead = laterRead || !p.acknowledged.IsZero()
-		if !laterRead {
-			w.oldestUnread = p
+		if !p.acknowledged.IsZero() {
+			w.unread = len(w.pending) - i - 1
+			// Only an exact receipt AND a completed upload free the next slot for reuse.
+			if count == i && isClosedChan(p.done) {
+				count++
+				latency = max(latency, p.acknowledged.Sub(p.sent))
+			}
 		}
-		switch {
-		case p.published || laterRead:
-			p.published = true
-		case isClosedChan(p.done) || f.Description == p.label:
-			p.published, newUpload = true, true
-		case newUpload:
-			w.resume = now.Add(3 * rawTick)
-		}
-	}
-	count := 0
-	var latency time.Duration
-	for _, p := range w.pending {
-		if p.acknowledged.IsZero() || !isClosedChan(p.done) {
-			break
-		}
-		count++
-		latency = max(latency, p.acknowledged.Sub(p.sent))
 	}
 	w.pending = w.pending[count:]
 	switch {
@@ -287,24 +289,27 @@ func (w *rawWindow) observe(v *rawView, now time.Time) (int, error) {
 	return count, nil
 }
 
-func (w *rawWindow) paused(ctx context.Context, now time.Time) bool {
-	p := w.oldestUnread
-	late := p != nil && now.Sub(p.sent) >= 4*time.Second
-	if late && w.receiptPause.IsZero() {
-		w.receiptPause = now
-		errors.LogDebug(ctx, "xdrive upload pause: no receipt through ", p.label, " on ", p.name, " for ", now.Sub(p.sent))
-	} else if !late && !w.receiptPause.IsZero() {
-		errors.LogDebug(ctx, "xdrive receipt pause ended after ", now.Sub(w.receiptPause))
-		w.receiptPause = time.Time{}
+// Feedback changes segment size and suppresses idle work, never the data clock.
+func (w *rawWindow) flushLimit(hasData bool) int {
+	if len(w.pending) >= rawSlots {
+		return 0
 	}
-	return late || now.Before(w.resume) || len(w.pending) >= rawSlots
+	if !hasData && (w.unread >= rawReadAhead || len(w.pending) >= rawSlots-rawReadAhead) {
+		return 0
+	}
+	if w.unread >= rawReadAhead {
+		return rawMinFile
+	}
+	return w.limit
 }
 
 func (s *rawStream) write() (err error) {
 	var buf bytes.Buffer
+	var ready time.Time
 	select {
 	case b := <-s.input:
 		buf.Write(b)
+		ready = time.Now()
 	case <-s.inputStop:
 		return nil
 	case <-s.ctx.Done():
@@ -320,6 +325,7 @@ func (s *rawStream) write() (err error) {
 	}()
 	w := rawWindow{limit: rawMinFile}
 	var seq int64
+	var waitLogged bool
 	last := time.Now()
 	stop := s.inputStop
 	for {
@@ -331,6 +337,9 @@ func (s *rawStream) write() (err error) {
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case b := <-input:
+			if buf.Len() == 0 {
+				ready = time.Now()
+			}
 			buf.Write(b)
 			continue
 		case <-stop:
@@ -338,8 +347,8 @@ func (s *rawStream) write() (err error) {
 			continue
 		case <-tick.C:
 		}
-		now, v := time.Now(), s.view.Load()
-		n, err := w.observe(v, now)
+		v, now := s.view.Load(), time.Now()
+		n, err := w.observe(ctx, v, now)
 		if err != nil {
 			return err
 		}
@@ -356,29 +365,48 @@ func (s *rawStream) write() (err error) {
 		if s.remaining(last) <= 0 {
 			return errors.New("timed out waiting for Drive slot or receipt")
 		}
-		if stop == nil && buf.Len() == 0 || w.paused(ctx, now) || s.store.cooling() {
+		limit := w.flushLimit(buf.Len() > 0)
+		if stop == nil && buf.Len() == 0 {
 			continue
 		}
 		i := int(seq % rawSlots)
 		id := s.owned[i].Load()
-		if seq != 0 && id == nil {
+		cooling := s.store.cooling()
+		if limit == 0 || cooling || seq != 0 && id == nil {
+			if buf.Len() > 0 && !waitLogged && now.Sub(ready) >= time.Second {
+				waitLogged = true
+				driveEvent(ctx, flatten(rawName(s.session, !s.server, i)), "data:"+strconv.FormatInt(seq, 10), "send_wait",
+					" ready_wait=", now.Sub(ready), " buffered=", buf.Len(), " pending=", len(w.pending), " unread=", w.unread,
+					" ring_full=", len(w.pending) >= rawSlots, " slot_created=", id != nil, " quota_cooldown=", cooling)
+			}
 			continue
 		}
+		waitLogged = false
 		name := rawName(s.session, !s.server, i)
 		label := strconv.FormatInt(seq, 10)
-		data := bytes.Clone(buf.Next(min(buf.Len(), w.limit)))
+		data := bytes.Clone(buf.Next(min(buf.Len(), limit)))
+		var wait time.Duration
 		meta := driveFile{Description: "data:" + label}
 		if len(data) == 0 {
 			meta.Description, data = "heartbeat:"+label, padding()
+		} else {
+			wait, ready = now.Sub(ready), now
 		}
 		p := &outstanding{name: flatten(name), label: meta.Description, ack: receipt(seq), sent: now, done: make(chan struct{})}
+		driveEvent(ctx, p.name, p.label, "scheduled", " bytes=", len(data), " ready_wait=", wait,
+			" backlog_bytes=", buf.Len(), " pending=", len(w.pending), " unread=", w.unread, " segment_limit=", limit)
 		covered := func(f driveFile) bool { return f.Description == p.ack }
+		publish := func(id string) (string, error) {
+			id, err := s.store.commitFile(traceDrive(ctx, p.name, p.label, "upload"), id, meta, data, covered)
+			driveEvent(ctx, p.name, p.label, "upload_done", " elapsed=", time.Since(p.sent), " ok=", err == nil)
+			return id, err
+		}
 		if seq == 0 {
 			meta.Name = name
 			if !s.server {
 				meta.Properties = map[string]string{"xdriveBank": rawProtocol}
 			}
-			first, err := s.store.commitFile(ctx, "", meta, data, covered)
+			first, err := publish("")
 			if err != nil {
 				return err
 			}
@@ -390,7 +418,8 @@ func (s *rawStream) write() (err error) {
 			p.id = *id
 			g.Go(func() error {
 				defer close(p.done)
-				return s.store.writeFile(ctx, p.id, meta, data, covered)
+				_, err := publish(p.id)
+				return err
 			})
 		}
 		w.pending = append(w.pending, p)
@@ -419,11 +448,12 @@ func (s *rawStream) Close() error {
 }
 
 type rawRead struct {
-	file driveFile
-	seq  int64
-	data chan []byte
-	head chan struct{}
-	err  error
+	file     driveFile
+	seq      int64
+	data     chan []byte
+	head     chan struct{}
+	err      error
+	selected time.Time
 }
 
 func (s *rawStream) read(first *driveFile) {
@@ -451,6 +481,7 @@ func (s *rawStream) read(first *driveFile) {
 			key := flatten(rawName(s.session, s.server, i))
 			label := strconv.FormatInt(n, 10)
 			waiting := time.Now()
+			reported := false
 			for ctx.Err() == nil {
 				v := s.view.Load()
 				f := v.at(key)
@@ -474,13 +505,14 @@ func (s *rawStream) read(first *driveFile) {
 						return
 					}
 					known[i] = f.ID
-					j := &rawRead{file: f, seq: n, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{})}
+					j := &rawRead{file: f, seq: n, data: make(chan []byte, rawMaxFile/rawChunk+1), head: make(chan struct{}), selected: time.Now()}
 					if sendUntil(ctx, jobs, j, nil, nil) != nil {
 						return
 					}
 					reads.Go(func() {
 						defer close(j.data)
-						j.err = s.store.readRaw(ctx, f, j.head, func(b []byte) error {
+						driveEvent(ctx, key, f.Description, "read_start", " wait_for_sequence=", j.selected.Sub(waiting), " read_ahead_wait=", time.Since(j.selected))
+						j.err = s.store.readRaw(traceDrive(ctx, key, f.Description, "revision"), f, j.head, func(b []byte) error {
 							if heartbeat {
 								return nil
 							}
@@ -491,6 +523,10 @@ func (s *rawStream) read(first *driveFile) {
 				}
 				// Retry this sequence even if successors are already visible. A server may
 				// have no reverse bank until its application makes the first write.
+				if !reported && (s.server || n > 0) && v.listed.Sub(waiting) >= time.Second {
+					driveEvent(ctx, key, "seq:"+label, "sequence_wait", " waited=", time.Since(waiting), " id_known=", f.ID != "", " has_revision=", f.Revision != "")
+					reported = true
+				}
 				if (s.server || n > 0) && s.remaining(waiting) <= 0 {
 					s.fail(errors.New("timed out waiting for Drive sequence ", n))
 					return
@@ -502,13 +538,18 @@ func (s *rawStream) read(first *driveFile) {
 		}
 	})
 	for j := range jobs {
+		head := time.Now()
 		close(j.head)
+		firstOutput := true
 		for b := range j.data {
 			if sendUntil(ctx, s.output, b, nil, s.closing) != nil && ctx.Err() != nil {
 				return
 			}
 			if isClosedChan(s.closing) {
 				s.markProgress()
+			} else if firstOutput {
+				firstOutput = false
+				driveEvent(ctx, j.file.Name, j.file.Description, "first_output", " selected_to_head=", head.Sub(j.selected), " head_to_output=", time.Since(head))
 			}
 		}
 		if j.err != nil {
@@ -516,6 +557,8 @@ func (s *rawStream) read(first *driveFile) {
 			return
 		}
 		clears.Go(func() error {
+			start := time.Now()
+			driveEvent(ctx, j.file.Name, j.file.Description, "receipt_start", " selected_to_receipt=", start.Sub(j.selected))
 			covered := func(f driveFile) bool {
 				if f.Description == "" {
 					return s.view.Load().gone
@@ -524,7 +567,8 @@ func (s *rawStream) read(first *driveFile) {
 				n, err := strconv.ParseInt(label, 10, 64)
 				return (kind == "data" || kind == "heartbeat" || kind == "read") && err == nil && n > j.seq && (n-j.seq)%rawSlots == 0
 			}
-			err := s.store.writeFile(s.ctx, j.file.ID, driveFile{Description: receipt(j.seq)}, padding(), covered)
+			err := s.store.writeFile(traceDrive(s.ctx, j.file.Name, j.file.Description, "receipt"), j.file.ID, driveFile{Description: receipt(j.seq)}, padding(), covered)
+			driveEvent(s.ctx, j.file.Name, j.file.Description, "receipt_done", " elapsed=", time.Since(start), " ok=", err == nil)
 			s.failOn(err)
 			return err
 		})
@@ -556,6 +600,7 @@ func (s *driveStorage) readRaw(ctx context.Context, f driveFile, head <-chan str
 			read.byteRange = fmt.Sprintf("bytes=%d-%d", start, end-1)
 		}
 		read.consume = func(resp *http.Response) error {
+			bodyStart := time.Now()
 			full := resp.StatusCode == http.StatusOK
 			if full {
 				if resp.Header.Get("Content-Range") != "" || resp.ContentLength >= 0 && resp.ContentLength != size {
@@ -576,6 +621,11 @@ func (s *driveStorage) readRaw(ctx context.Context, f driveFile, head <-chan str
 					var extra [1]byte
 					if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
 						return cmp.Or[error](err, errDriveRange)
+					}
+				}
+				if *pos == start {
+					if t, ok := ctx.Value(driveTraceKey{}).(driveTrace); ok {
+						driveEvent(ctx, t.slot, t.publication, "revision_chunk", " offset=", start, " bytes=", len(b), " after_headers=", time.Since(bodyStart))
 					}
 				}
 				if err := out(b); err != nil {
