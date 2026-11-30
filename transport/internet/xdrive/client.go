@@ -232,6 +232,11 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 		}
 		t.parallel = plain.Clone()
 		t.parallel.DialTLSContext, t.parallel.ForceAttemptHTTP2, t.parallel.HTTP2 = dialTCP(true), true, h2
+		if slices.Equal(tlsConfig.NextProtocol, []string{"http/1.1"}) {
+			// No multiplexing to discover: concurrent requests need separate connections from the first dial.
+			t.secure, t.parallel = t.parallel, nil
+			return &http.Client{Transport: t}
+		}
 		primary := t.parallel.Clone()
 		primary.MaxConnsPerHost = 1
 		t.secure = primary
@@ -322,9 +327,6 @@ func (p *connPool) charge(r *http.Request) (*connLane, int64) {
 	}
 	read, _ := r.Context().Value(mediaReadKey{}).(*mediaRead)
 	work := max(0, r.ContentLength) + (256 << 10)
-	if read != nil {
-		work += int64(read.size)
-	}
 	best := -1
 	for off := range p.lanes {
 		i := (p.next + off) % len(p.lanes)

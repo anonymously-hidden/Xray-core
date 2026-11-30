@@ -70,6 +70,24 @@ type rawView struct {
 	changed     chan struct{} // Closed when this snapshot is superseded.
 }
 
+// A slot ID is bound once: by the client's create, or by a scoped LIST on the server.
+type rawSlot struct {
+	id    string
+	ready chan struct{}
+}
+
+func (slot *rawSlot) known() string {
+	if isClosedChan(slot.ready) {
+		return slot.id
+	}
+	return ""
+}
+
+func (slot *rawSlot) bind(id string) {
+	slot.id = id
+	close(slot.ready)
+}
+
 func (v *rawView) at(name string) driveFile {
 	if f := v.files[name].file; f != nil {
 		return *f
@@ -83,7 +101,7 @@ type rawStream struct {
 	sessionTTL                    time.Duration
 	session, clientSlot           string // On the server, the discovered uplink slot zero.
 	server                        bool
-	owned, remoteOwned            [rawSlots]atomic.Pointer[string]
+	outgoing, incoming            [rawSlots]rawSlot
 	started, inputStop, lock      chan struct{}
 	stopOnce                      sync.Once
 	input, output                 chan []byte
@@ -91,15 +109,20 @@ type rawStream struct {
 	view                          atomic.Pointer[rawView] // One folder-scoped snapshot covers both directions.
 }
 
-func newRawConn(ctx context.Context, store *driveStorage, ttl time.Duration, session string, first *driveFile, release func()) *Conn {
+func newRawConn(ctx context.Context, store *driveStorage, ttl time.Duration, session string, discovery map[string]Entry, release func()) *Conn {
 	c := baseConn(ctx, release)
 	s := &rawStream{
-		Conn: c, store: store, sessionTTL: ttl, session: session, server: first != nil,
+		Conn: c, store: store, sessionTTL: ttl, session: session, server: discovery != nil,
 		started: make(chan struct{}), inputStop: make(chan struct{}), lock: make(chan struct{}, 1),
 		input: make(chan []byte), output: make(chan []byte, 2), writeDone: make(chan struct{}), readDone: make(chan struct{}), pollDone: make(chan struct{}),
 	}
-	if first != nil {
-		s.clientSlot = first.ID
+	for i := range rawSlots {
+		s.outgoing[i].ready = make(chan struct{})
+		s.incoming[i].ready = make(chan struct{})
+	}
+	if s.server {
+		s.clientSlot = discovery[flatten(rawName(session, true, 0))].file.ID
+		s.failOn(s.learnSlots(discovery))
 	}
 	s.view.Store(&rawView{changed: make(chan struct{})})
 	c.reader, c.writer = s, s
@@ -115,7 +138,7 @@ func newRawConn(ctx context.Context, store *driveStorage, ttl time.Duration, ses
 		}
 		s.failOn(err)
 	}()
-	go s.readWindow(first)
+	go s.readWindow()
 	return c
 }
 
@@ -126,8 +149,8 @@ func (s *rawStream) Err() error            { return cmp.Or(context.Cause(s.ctx),
 func (s *rawStream) Wake()                 {} // Polling has a fixed clock, including when idle.
 
 func (s *rawStream) anchor() string {
-	if id := s.owned[0].Load(); !s.server && id != nil {
-		return *id
+	if !s.server {
+		return s.outgoing[0].known()
 	}
 	return s.clientSlot
 }
@@ -191,6 +214,12 @@ func (s *rawStream) poll() {
 			v.ended = f.Properties[closeProperty(!s.server)] == "1"
 		}
 		v.expired = s.expiredBank(v)
+		if s.server && !v.gone && !v.ended && v.expired == nil {
+			if err := s.learnSlots(entries); err != nil {
+				s.fail(err)
+				return
+			}
+		}
 		if v.expired != nil {
 			v.gone = true
 		}
@@ -240,10 +269,12 @@ func (s *rawStream) expiredBank(v *rawView) map[string]Entry {
 				seq >= 0 && seq%rawSlots != int64(i) {
 				return nil
 			}
-			if !up {
-				if known := s.owned[i].Load(); known != nil && *known != f.ID {
-					return nil
-				}
+			slot := &s.outgoing[i]
+			if up {
+				slot = &s.incoming[i]
+			}
+			if known := slot.known(); known != "" && known != f.ID {
+				return nil
 			}
 			if _, duplicate := ids[f.ID]; duplicate {
 				return nil
@@ -284,12 +315,12 @@ func padding() []byte {
 	return b
 }
 
-// The client creates both banks after publishing the first uplink slot.
+// Set up both banks alongside the first data upload. Only slot zero carries application data at creation.
 func (s *rawStream) prepare(parent context.Context) error {
 	g, ctx := errgroup.WithContext(parent)
 	g.SetLimit(4)
 	for i := range rawSlots {
-		for direction, bank := range []*[rawSlots]atomic.Pointer[string]{&s.remoteOwned, &s.owned} {
+		for direction, bank := range []*[rawSlots]rawSlot{&s.incoming, &s.outgoing} {
 			up := direction == 1
 			if up && i == 0 {
 				continue
@@ -298,11 +329,17 @@ func (s *rawStream) prepare(parent context.Context) error {
 				return g.Wait()
 			}
 			g.Go(func() error {
-				// An early downlink slot lets the server respond while the rest of the bank is still being created.
 				f := driveFile{Name: rawName(s.session, up, i), Description: receipt(int64(i - rawSlots))}
-				id, err := s.store.commitFile(traceDrive(ctx, flatten(f.Name), f.Description, "setup"), "", f, padding(), nil)
+				if i < rawWindowReads {
+					f.Properties = map[string]string{"xdriveBank": rawProtocol}
+				}
+				covered := func(stored driveFile) bool {
+					// The server can already have published to this newly created downlink slot.
+					return !up && (stored.Description == "data:"+strconv.Itoa(i) || stored.Description == receipt(int64(i)))
+				}
+				id, err := s.store.commitFile(traceDrive(ctx, flatten(f.Name), f.Description, "setup"), "", f, padding(), covered)
 				if err == nil {
-					bank[i].Store(&id)
+					bank[i].bind(id)
 				}
 				return err
 			})
@@ -311,38 +348,43 @@ func (s *rawStream) prepare(parent context.Context) error {
 	if err := g.Wait(); err != nil {
 		return err
 	}
+	if err := waitContext(parent, s.outgoing[0].ready); err != nil {
+		return err
+	}
 	return s.store.writeFile(parent, s.anchor(), driveFile{Properties: map[string]string{rawSetupDone: "1"}}, nil, func(f driveFile) bool {
 		return f.Properties[rawSetupDone] == "1"
 	})
 }
 
-// The client owns creation. The server adopts each downlink slot from the scoped lookup.
-func (s *rawStream) sendSlotID(i int, v *rawView) (*string, error) {
-	id := s.owned[i].Load()
-	if !s.server {
-		return id, nil
-	}
-	f := v.at(flatten(rawName(s.session, false, i)))
-	switch {
-	case f.ID == "":
-		return id, nil
-	case id != nil:
-		if f.ID != *id {
-			return nil, errDriveScope
+// Remember identities, not publication state. A later LIST can be stale or omit a known file.
+func (s *rawStream) learnSlots(files map[string]Entry) error {
+	for i := range rawSlots {
+		for direction, bank := range []*[rawSlots]rawSlot{&s.outgoing, &s.incoming} {
+			up := direction == 1
+			f := files[flatten(rawName(s.session, up, i))].file
+			if f == nil {
+				continue
+			}
+			if id := bank[i].known(); id != "" {
+				if id != f.ID {
+					return errDriveScope
+				}
+				continue
+			}
+			if !up && f.Description != receipt(int64(i-rawSlots)) {
+				return errDriveScope
+			}
+			bank[i].bind(f.ID)
 		}
-		return id, nil
-	case f.Description != receipt(int64(i-rawSlots)) || !driveIDPattern.MatchString(f.ID):
-		return nil, errDriveScope
-	default:
-		s.owned[i].Store(&f.ID)
-		return &f.ID, nil
 	}
+	return nil
 }
 
 type outstanding struct {
-	id, name, label, ack string
-	sent, acknowledged   time.Time
-	done                 chan struct{}
+	slot               *rawSlot
+	name, label, ack   string
+	sent, acknowledged time.Time
+	done               chan struct{}
 }
 
 type rawWindow struct {
@@ -357,10 +399,11 @@ func (w *rawWindow) observe(ctx context.Context, v *rawView, now time.Time) (int
 	w.unread = len(w.pending)
 	for i, p := range w.pending {
 		f := v.at(p.name)
-		if f.ID != "" && f.ID != p.id {
+		id := p.slot.known()
+		if id != "" && f.ID != "" && f.ID != id {
 			return 0, errDriveScope
 		}
-		if p.acknowledged.IsZero() && f.Description == p.ack {
+		if id != "" && f.ID == id && p.acknowledged.IsZero() && f.Description == p.ack {
 			p.acknowledged = now
 			driveEvent(ctx, p.name, p.label, "receipt_seen", " since_schedule=", now.Sub(p.sent), " snapshot_age=", now.Sub(v.listed))
 		}
@@ -410,6 +453,9 @@ func (s *rawStream) write() (err error) {
 	tick := time.NewTicker(rawTick)
 	defer tick.Stop()
 	g, ctx := errgroup.WithContext(s.ctx)
+	if !s.server {
+		g.Go(func() error { return s.prepare(ctx) })
+	}
 	defer func() {
 		s.failOn(err)
 		err = cmp.Or(g.Wait(), err)
@@ -467,18 +513,16 @@ func (s *rawStream) write() (err error) {
 		}
 		limit := w.flushLimit()
 		i := int(seq % rawSlots)
-		id, err := s.sendSlotID(i, v)
-		if err != nil {
-			return err
-		}
+		slot := &s.outgoing[i]
+		id := slot.known()
 		create := seq == 0 && !s.server
 		cooling := s.store.cooling()
-		if limit == 0 || cooling || !create && id == nil {
+		if limit == 0 || cooling || !create && id == "" {
 			if buf.Len() > 0 && !waitLogged && now.Sub(ready) >= time.Second {
 				waitLogged = true
 				driveEvent(ctx, flatten(rawName(s.session, !s.server, i)), "data:"+strconv.FormatInt(seq, 10), "send_wait",
 					" ready_wait=", now.Sub(ready), " buffered=", buf.Len(), " pending=", len(w.pending), " unread=", w.unread,
-					" ring_full=", len(w.pending) >= rawSlots, " slot_created=", id != nil, " quota_cooldown=", cooling)
+					" ring_full=", len(w.pending) >= rawSlots, " slot_created=", id != "", " quota_cooldown=", cooling)
 			}
 			continue
 		}
@@ -489,34 +533,23 @@ func (s *rawStream) write() (err error) {
 		wait := now.Sub(ready)
 		ready = now
 		meta := driveFile{Description: "data:" + label}
-		p := &outstanding{name: flatten(name), label: meta.Description, ack: receipt(seq), sent: now, done: make(chan struct{})}
+		p := &outstanding{slot: slot, name: flatten(name), label: meta.Description, ack: receipt(seq), sent: now, done: make(chan struct{})}
 		driveEvent(ctx, p.name, p.label, "scheduled", " bytes=", len(data), " ready_wait=", wait,
 			" backlog_bytes=", buf.Len(), " pending=", len(w.pending), " unread=", w.unread, " segment_limit=", limit)
 		covered := func(f driveFile) bool { return f.Description == p.ack }
-		publish := func(id string) (string, error) {
-			id, err := s.store.commitFile(traceDrive(ctx, p.name, p.label, "upload"), id, meta, data, covered)
-			driveEvent(ctx, p.name, p.label, "upload_done", " elapsed=", time.Since(p.sent), " ok=", err == nil)
-			return id, err
-		}
 		if create {
 			meta.Name = name
 			meta.Properties = map[string]string{"xdriveBank": rawProtocol}
-			first, err := publish("")
-			if err != nil {
-				return err
-			}
-			s.owned[0].Store(&first)
-			p.id = first
-			close(p.done)
-			g.Go(func() error { return s.prepare(ctx) })
-		} else {
-			p.id = *id
-			g.Go(func() error {
-				defer close(p.done)
-				_, err := publish(p.id)
-				return err
-			})
 		}
+		g.Go(func() error {
+			defer close(p.done)
+			published, err := s.store.commitFile(traceDrive(ctx, p.name, p.label, "upload"), id, meta, data, covered)
+			if create && err == nil {
+				slot.bind(published)
+			}
+			driveEvent(ctx, p.name, p.label, "upload_done", " elapsed=", time.Since(p.sent), " ok=", err == nil)
+			return err
+		})
 		w.pending = append(w.pending, p)
 		seq++
 	}

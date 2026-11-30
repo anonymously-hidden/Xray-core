@@ -50,8 +50,6 @@ type (
 
 type mediaRead struct {
 	lane, stalled *connLane // This span's last GET and the lane to skip on its next attempt.
-	size          int
-	byteRange     string
 	consume       func(*http.Response) error
 }
 
@@ -108,7 +106,7 @@ func newDriveStorage(settings *internet.MemoryStreamConfig, config *Config) (*dr
 	if s.folder == "appDataFolder" {
 		s.space = s.folder
 	}
-	for i, limit := range [laneCount]int{48, min(driveMaxInflight, 4*int(mediaConns))} {
+	for i, limit := range [laneCount]int{48, min(driveMaxInflight, max(rawWindowReads, 4*int(mediaConns)))} {
 		s.pools[i] = newConnPool(config.Xmux, [laneCount]int32{0, mediaConns}[i], client)
 		s.permits[i] = make(chan struct{}, limit)
 	}
@@ -394,8 +392,7 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 			return false, err
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
-		if stream != nil && stream.byteRange != "" {
-			req.Header.Set("Range", stream.byteRange)
+		if stream != nil {
 			req.Header.Set("Accept-Encoding", "identity")
 		} else if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
@@ -413,7 +410,7 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 				if trace.op != "list" && trace.op != "setup" || sendErr != nil || time.Since(queued) >= time.Second {
 					driveEvent(ctx, trace.slot, trace.publication, "http", " op=", trace.op, " method=", method, " attempt=", attempt,
 						" status=", status, " admit=", dispatch.Sub(queued), " headers=", returned.Sub(dispatch),
-						" consume=", time.Since(returned), " range=", req.Header.Get("Range"), " ok=", sendErr == nil)
+						" consume=", time.Since(returned), " ok=", sendErr == nil)
 				}
 			}()
 		}
@@ -613,6 +610,7 @@ func (s *driveStorage) lookup(ctx context.Context, path string, byID, measureAge
 		"supportsAllDrives": {"true"}, "includeItemsFromAllDrives": {"true"},
 	}
 	entries, seen := make(map[string]Entry), make(map[string]bool)
+	invalidSessions := make(map[string]bool)
 	for {
 		var clock driveClock
 		var page struct {
@@ -636,19 +634,19 @@ func (s *driveStorage) lookup(ctx context.Context, path string, byID, measureAge
 			if measureAge {
 				f.modifiedAge = driveModifiedAge(clock.served, f.ModifiedTime)
 			}
-			name, suffix, _ := strings.Cut(rest, flatSeparator)
+			name, _, _ := strings.Cut(rest, flatSeparator)
 			switch {
 			case discovery:
-				if !safeSessionID(name) || suffix != uplinkDir+"~s0" || f.Properties["xdriveBank"] != rawProtocol {
+				if !safeSessionID(name) || f.Properties["xdriveBank"] != rawProtocol {
 					continue
 				}
 				created, err := time.Parse(time.RFC3339Nano, f.CreatedTime)
-				if _, duplicate := entries[name]; duplicate || err != nil {
-					entries[name] = Entry{} // Keep the name ineligible on subsequent pages.
+				if _, duplicate := entries[f.Name]; duplicate || err != nil {
+					invalidSessions[name] = true
 					continue
 				}
 				created = clock.observed.Add(-max(0, clock.served.Sub(created)))
-				entries[name] = Entry{Name: name, created: created, file: &f}
+				entries[f.Name] = Entry{Name: name, created: created, file: &f}
 			case !hasLeaf:
 				entries[name] = Entry{Name: name}
 			case byID:
@@ -661,6 +659,9 @@ func (s *driveStorage) lookup(ctx context.Context, path string, byID, measureAge
 			}
 		}
 		if page.NextPageToken == "" {
+			if len(invalidSessions) != 0 {
+				maps.DeleteFunc(entries, func(_ string, e Entry) bool { return invalidSessions[e.Name] })
+			}
 			return entries, nil
 		}
 		seen[page.NextPageToken] = true

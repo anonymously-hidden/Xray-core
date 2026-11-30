@@ -296,14 +296,14 @@ func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
 	defer tick.Stop()
 	for l.ctx.Err() == nil {
 		start := time.Now()
-		entries, err := drive.List(l.ctx, sessionsDir) // Lists the first uplink data slots.
+		entries, err := drive.lookup(l.ctx, sessionsDir, false, false) // Includes the visible slots in both initial windows.
 		if err != nil && !isAuthError(err) {
 			errors.LogWarningInner(logCtx, err, "failed to discover Drive sessions")
 		}
 		now := time.Now()
 		for _, entry := range entries {
 			id, f := entry.Name, entry.file
-			if f.Description != "data:0" || f.Size <= 0 || f.Size > rawMinFile || !now.Before(entry.created.Add(l.sessionTTL)) {
+			if f.Name != flatten(rawName(id, true, 0)) || f.Description != "data:0" || f.Size <= 0 || f.Size > rawMinFile || !now.Before(entry.created.Add(l.sessionTTL)) {
 				continue
 			}
 			if _, seen := l.handled[id]; seen {
@@ -316,7 +316,7 @@ func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
 				l.handled[id] = now
 				driveEvent(logCtx, f.Name, f.Description, "discovered", " bytes=", f.Size, " list_elapsed=", now.Sub(start))
 				errors.LogInfo(logCtx, "accepted session ", id)
-				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, f, release))
+				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, entries, release))
 			}
 		}
 		maps.DeleteFunc(l.handled, func(_ string, last time.Time) bool { return now.Sub(last) > 2*l.sessionTTL })

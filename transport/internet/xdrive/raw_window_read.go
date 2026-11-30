@@ -1,6 +1,7 @@
 package xdrive
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -16,9 +17,8 @@ import (
 const rawWindowReads = 10
 
 type rawWindowResult struct {
-	id   string
-	data []byte
-	err  error
+	id  string
+	err error
 }
 
 type rawWindowJob struct {
@@ -26,11 +26,13 @@ type rawWindowJob struct {
 	name   string
 	head   chan struct{}
 	result chan rawWindowResult
+	body   []byte // Published prefixes are immutable, including across retries.
+	sent   int
 }
 
 // The ordered reader owns the ten-slot window and the transition to ACK. A
 // look-ahead worker stops reading as soon as its own generation is complete.
-func (s *rawStream) readWindow(first *driveFile) {
+func (s *rawStream) readWindow() {
 	defer close(s.readDone)
 	defer close(s.output)
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -41,9 +43,8 @@ func (s *rawStream) readWindow(first *driveFile) {
 	defer reads.Wait()
 	defer cancel()
 
-	var known [rawSlots]string
-	if first != nil {
-		known[0] = first.ID
+	if !s.server && waitContext(ctx, s.started) != nil {
+		return
 	}
 	verified := make(chan int64, rawWindowReads)
 	frontier := int64(-1)
@@ -56,9 +57,8 @@ func (s *rawStream) readWindow(first *driveFile) {
 			seq: seq, name: flatten(rawName(s.session, s.server, i)),
 			head: make(chan struct{}), result: make(chan rawWindowResult, 1),
 		}
-		id := known[i]
 		reads.Go(func() {
-			result := s.readWindowSlot(ctx, j, i, id)
+			result := s.readWindowSlot(ctx, j, &s.incoming[i])
 			if result.err == nil {
 				select {
 				case verified <- j.seq:
@@ -83,13 +83,12 @@ func (s *rawStream) readWindow(first *driveFile) {
 			}
 			return
 		}
-		known[seq%rawSlots] = result.id
 		label := "data:" + strconv.FormatInt(seq, 10)
-		if err := sendUntil(ctx, s.output, result.data, nil, s.closing); err != nil && ctx.Err() != nil {
+		if err := job.outputTo(ctx, s, len(job.body)); err != nil {
 			return
 		}
 		s.markProgress()
-		driveEvent(ctx, job.name, label, "first_output", " bytes=", len(result.data))
+		jobs[i] = start(seq + rawWindowReads)
 
 		id, name, generation := result.id, job.name, seq
 		receipts.Go(func() error {
@@ -108,7 +107,6 @@ func (s *rawStream) readWindow(first *driveFile) {
 			s.failOn(err)
 			return err
 		})
-		jobs[i] = start(seq + rawWindowReads)
 	}
 }
 
@@ -149,13 +147,20 @@ func (s *rawStream) waitWindowHead(ctx context.Context, job *rawWindowJob, verif
 	}
 }
 
-func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, index int, id string) rawWindowResult {
+func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, slot *rawSlot) rawWindowResult {
 	ctx = traceDrive(ctx, job.name, "seq:"+strconv.FormatInt(job.seq, 10), "window_get")
 	ctx = context.WithValue(ctx, mediaHeadKey{}, (<-chan struct{})(job.head))
 	ctx = context.WithValue(ctx, spanRescueKey{}, func() bool { return isClosedChan(job.head) && !s.store.cooling() })
 	read := new(mediaRead)
 	var failingSince time.Time
-	var reportedID, reportedStale bool
+	var reportedStale bool
+	if slot.known() == "" {
+		driveEvent(ctx, job.name, "seq:"+strconv.FormatInt(job.seq, 10), "window_wait_id")
+		if err := waitContext(ctx, slot.ready); err != nil {
+			return rawWindowResult{err: err}
+		}
+	}
+	id := slot.id
 	for ctx.Err() == nil {
 		v := s.view.Load()
 		if v.gone || v.ended {
@@ -163,41 +168,13 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, index
 		}
 
 		f := v.at(job.name)
-		if f.ID != "" && id != "" && f.ID != id {
+		if f.ID != "" && f.ID != id {
 			return rawWindowResult{err: errDriveScope}
-		}
-		if id == "" {
-			if s.server {
-				id = f.ID
-			} else if owned := s.remoteOwned[index].Load(); owned != nil {
-				id = *owned
-				if f.ID != "" && f.ID != id {
-					return rawWindowResult{err: errDriveScope}
-				}
-			}
-			if id != "" && !driveIDPattern.MatchString(id) {
-				return rawWindowResult{err: errDriveScope}
-			}
-		}
-
-		if id == "" {
-			if !reportedID {
-				driveEvent(ctx, job.name, "seq:"+strconv.FormatInt(job.seq, 10), "window_wait_id")
-				reportedID = true
-			}
-			if s.server {
-				if waitContext(ctx, v.changed) != nil {
-					break
-				}
-			} else if sleepContext(ctx, rawTick) != nil {
-				break
-			}
-			continue
 		}
 
 		// Each slot has one sequential GET loop. An unsuccessful read goes
 		// straight back through Drive admission, which owns quota backoff.
-		b, err := s.store.readWindowBlock(ctx, id, job.seq, read)
+		complete, err := s.readWindowBlock(ctx, id, job, read)
 		switch {
 		case err == errDriveScope || isAuthError(err):
 			return rawWindowResult{err: err}
@@ -213,11 +190,15 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, index
 			if sleepContext(ctx, driveInitialBackoff) != nil {
 				return rawWindowResult{err: ctx.Err()}
 			}
-		case b != nil:
-			driveEvent(ctx, job.name, "data:"+strconv.FormatInt(job.seq, 10), "window_verified", " bytes=", len(b))
-			return rawWindowResult{id: id, data: b}
+		case complete:
+			driveEvent(ctx, job.name, "data:"+strconv.FormatInt(job.seq, 10), "window_verified", " bytes=", len(job.body))
+			return rawWindowResult{id: id}
 		default:
-			failingSince = time.Time{}
+			if job.sent == 0 {
+				failingSince = time.Time{}
+			} else if !failingSince.IsZero() && s.remaining(failingSince) <= 0 {
+				return rawWindowResult{err: errors.New("Drive sequence disappeared during read: ", job.seq)}
+			}
 			if !reportedStale {
 				driveEvent(ctx, job.name, "seq:"+strconv.FormatInt(job.seq, 10), "window_stale")
 				reportedStale = true
@@ -227,18 +208,29 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, index
 	return rawWindowResult{err: ctx.Err()}
 }
 
-// A single response supplies the expected sequence tag, size and complete body.
-// A failed body is discarded in full before retry, so nothing escapes twice.
-func (s *driveStorage) readWindowBlock(ctx context.Context, id string, seq int64, read *mediaRead) ([]byte, error) {
-	var data []byte
-	label := "data:" + strconv.FormatInt(seq, 10)
-	prefix := rawMIME + "data-" + strconv.FormatInt(seq, 10) + "-"
+func (j *rawWindowJob) outputTo(ctx context.Context, s *rawStream, end int) error {
+	if err := sendUntil(ctx, s.output, j.body[j.sent:end:end], nil, s.closing); err != nil {
+		if ctx.Err() != nil || !isClosedChan(s.closing) {
+			return err
+		}
+	} else if j.sent == 0 {
+		driveEvent(ctx, j.name, "data:"+strconv.FormatInt(j.seq, 10), "first_output", " bytes=", end)
+	}
+	j.sent = end
+	return nil
+}
+
+// Only the ordered head streams a framed response. A retry must reproduce its
+// delivered prefix before contributing a suffix; an incomplete GET never earns an ACK.
+func (s *rawStream) readWindowBlock(ctx context.Context, id string, job *rawWindowJob, read *mediaRead) (bool, error) {
+	var complete bool
+	label := "data:" + strconv.FormatInt(job.seq, 10)
+	prefix := rawMIME + "data-" + strconv.FormatInt(job.seq, 10) + "-"
 	read.consume = func(resp *http.Response) error {
 		typ := resp.Header.Get("Content-Type")
 		length, current := strings.CutPrefix(typ, prefix)
 		if !current {
-			// Keep a connection reusable for the small initialized/ACK body.
-			io.CopyN(io.Discard, resp.Body, 1001)
+			// The headers already rule out this generation. Do not wait for stale media.
 			return nil
 		}
 		size, err := strconv.ParseInt(length, 10, 64)
@@ -248,19 +240,42 @@ func (s *driveStorage) readWindowBlock(ctx context.Context, id string, seq int64
 			encoding != "" && encoding != "identity" || resp.ContentLength >= 0 && resp.ContentLength != size {
 			return errDriveScope
 		}
-		b, err := readAdapterBody(resp.Body, size)
-		if err != nil {
-			return err
+		if job.body == nil {
+			job.body = make([]byte, size)
+		} else if int64(len(job.body)) != size {
+			return errDriveScope
 		}
-		if int64(len(b)) != size {
-			return io.ErrUnexpectedEOF
+		if job.sent > 0 {
+			replay := make([]byte, job.sent)
+			if _, err := io.ReadFull(resp.Body, replay); err != nil {
+				return err
+			}
+			if !bytes.Equal(replay, job.body[:job.sent]) {
+				return errDriveScope
+			}
 		}
-		data = b
+		for offset := job.sent; offset < len(job.body); {
+			n, err := io.ReadAtLeast(resp.Body, job.body[offset:min(offset+(32<<10), len(job.body))], 1)
+			if err != nil {
+				return err
+			}
+			offset += n
+			if offset < len(job.body) && resp.ContentLength == size && isClosedChan(job.head) {
+				if err := job.outputTo(ctx, s, offset); err != nil {
+					return err
+				}
+			}
+		}
+		var extra [1]byte
+		if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
+			if err != nil {
+				return err
+			}
+			return errDriveScope
+		}
+		complete = true
 		return nil
 	}
-	_, err := s.request(context.WithValue(ctx, mediaReadKey{}, read), mediaLane, http.MethodGet, filesURL+"/"+id+"?alt=media&supportsAllDrives=true", "", nil, 0, nil)
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
+	_, err := s.store.request(context.WithValue(ctx, mediaReadKey{}, read), mediaLane, http.MethodGet, filesURL+"/"+id+"?alt=media&supportsAllDrives=true", "", nil, 0, nil)
+	return complete, err
 }
