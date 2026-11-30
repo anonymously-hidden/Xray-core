@@ -15,6 +15,7 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
+	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -187,6 +188,22 @@ func serviceDial[T any](owner context.Context, settings *internet.MemoryStreamCo
 	}
 }
 
+// Browser presets supply their own ALPN. An explicit offer belongs in the real
+// ClientHello; with ECH, uTLS already takes the inner offer from the config.
+func setFingerprintALPN(conn *tls.UConn, protocols []string) error {
+	if err := conn.BuildHandshakeState(); err != nil {
+		return err
+	}
+	for _, ext := range conn.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = protocols
+			return nil
+		}
+	}
+	conn.Extensions = append(conn.Extensions, &utls.ALPNExtension{AlpnProtocols: protocols})
+	return nil
+}
+
 func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings *internet.MemoryStreamConfig, stall time.Duration, maxConns int) *http.Client {
 	connCtx, cancel := context.WithCancel(connCtx)
 	streamSettings = cmp.Or(streamSettings, &internet.MemoryStreamConfig{})
@@ -207,19 +224,28 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 			cfg := tlsConfig.GetTLSConfig(tls.WithDestination(host))
 			var tlsConn tls.Interface
 			if fingerprint != nil {
-				tlsConn = tls.UClient(conn, cfg, fingerprint).(*tls.UConn)
+				uconn := tls.UClient(conn, cfg, fingerprint).(*tls.UConn)
+				if len(tlsConfig.NextProtocol) > 0 && cfg.EncryptedClientHelloConfigList == nil && *fingerprint != utls.HelloGolang {
+					if err := setFingerprintALPN(uconn, cfg.NextProtos); err != nil {
+						conn.Close()
+						return nil, err
+					}
+				}
+				tlsConn = uconn
 			} else {
 				tlsConn = tls.Client(conn, cfg).(*tls.Conn)
 			}
-			handshake := tlsConn.HandshakeContext
-			if uconn, ok := tlsConn.(*tls.UConn); ok && h1Only {
-				handshake = uconn.WebsocketHandshakeContext
-			}
 			ctx, cancel := context.WithTimeout(ctx, stall)
 			defer cancel()
-			if err := handshake(ctx); err != nil {
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				conn.Close()
 				return nil, err
+			}
+			// HTTP over TLS without ALPN falls back to HTTP/1.1.
+			proto := cmp.Or(tlsConn.NegotiatedProtocol(), "http/1.1")
+			if (proto != "h2" && proto != "http/1.1") || (len(tlsConfig.NextProtocol) > 0 && !slices.Contains(tlsConfig.NextProtocol, proto)) {
+				conn.Close()
+				return nil, errors.New("unsupported TCP HTTP protocol: ", proto, " (configured ALPN: ", tlsConfig.NextProtocol, ")")
 			}
 			return tlsConn, nil
 		})

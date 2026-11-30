@@ -463,14 +463,16 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 		if tracing {
 			returned := time.Now()
 			status := 0
+			proto := "-"
 			if resp != nil {
 				status = resp.StatusCode
+				proto = resp.Proto
 			}
 			defer func() {
 				if trace.op != "list" && trace.op != "setup" || sendErr != nil || time.Since(queued) >= time.Second {
 					driveEvent(ctx, trace.slot, trace.publication, "http", " op=", trace.op, " method=", method, " attempt=", attempt,
 						" status=", status, " admit=", dispatch.Sub(queued), " headers=", returned.Sub(dispatch),
-						" consume=", time.Since(returned), " ok=", sendErr == nil)
+						" consume=", time.Since(returned), " ok=", sendErr == nil, " proto=", proto)
 				}
 			}()
 		}

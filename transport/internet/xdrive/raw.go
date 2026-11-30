@@ -27,8 +27,9 @@ const (
 	rawProtocol     = "XDRVRAW3W"
 	rawSetupDone    = "xdriveSetupDone"
 	rawTick         = 100 * time.Millisecond
+	rawListInterval = 500 * time.Millisecond
 	rawSlots        = 100
-	rawWindowReads  = 3
+	rawWindowReads  = 10
 	rawReadStagger  = 150 * time.Millisecond
 	rawMinFile      = 512 << 10
 	rawMaxFile      = 2 << 20
@@ -230,7 +231,7 @@ func (s *rawStream) poll(endReads context.CancelFunc) (err error) {
 	defer close(s.pollDone)
 	defer endReads()
 	defer func() { s.failOn(err) }()
-	tick := time.Tick(rawTick)
+	tick := time.Tick(rawListInterval)
 	key := s.slot(clientBank, 0).key
 	listCtx := traceDrive(s.ctx, sessionPrefix(s.session), "", "list")
 	for s.ctx.Err() == nil {
@@ -387,15 +388,25 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 
 func (s *rawStream) prepare(parent context.Context) error {
 	g, ctx := errgroup.WithContext(parent)
-	g.SetLimit(4)
+	g.SetLimit(10)
+	warm := make(chan struct{})
+	warmed := sync.OnceFunc(func() { close(warm) })
 	for n := range s.rawBank {
 		if n == int(clientBank) {
 			continue
 		}
-		if ctx.Err() != nil {
+		// Four cold creates establish connections. Pace later submissions so
+		// available IDs stay ahead of the writer without a burst of new dials.
+		if n > 4 && (waitContext(ctx, warm) != nil || sleepContext(ctx, rawTick) != nil) {
 			break
 		}
-		g.Go(func() error { return s.put(ctx, &s.rawBank[n], int64(n/2-rawSlots), "setup", nil) })
+		g.Go(func() error {
+			err := s.put(ctx, &s.rawBank[n], int64(n/2-rawSlots), "setup", nil)
+			if err == nil {
+				warmed()
+			}
+			return err
+		})
 	}
 	if err := g.Wait(); err != nil {
 		return err
@@ -439,9 +450,9 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 		}
 	}
 	switch {
-	case lag > 2*time.Second:
+	case lag > 6*time.Second:
 		s.limit.Store(max(rawMinFile, s.limit.Load()/2))
-	case lag > 0 && lag <= time.Second:
+	case lag > 0 && lag <= 3*time.Second:
 		s.limit.Store(min(rawMaxFile, s.limit.Load()+(128<<10)))
 	}
 	return complete, nil
@@ -608,7 +619,7 @@ func (j *rawWindowJob) publish(n int) {
 	}
 }
 
-// The ordered reader owns the three-slot window and the transition to ACK. A
+// The ordered reader owns the receive window and the transition to ACK. A
 // look-ahead worker stops reading as soon as its own generation is complete.
 func (s *rawStream) readWindow(ctx context.Context) {
 	defer close(s.readDone)

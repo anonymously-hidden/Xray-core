@@ -201,7 +201,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 func (l *Listener) acceptLoop(logCtx context.Context) {
 	var ticks <-chan time.Time
 	if _, drive := l.storage.backend.(*driveStorage); drive {
-		ticks = time.Tick(rawTick)
+		ticks = time.Tick(rawListInterval)
 	}
 	delay := l.minPollInterval
 	active := time.Now()
