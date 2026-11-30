@@ -478,16 +478,18 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 }
 
 type driveFile struct {
-	MimeType    string            `json:"mimeType,omitempty"`
-	Trashed     bool              `json:"trashed,omitempty"`
-	CreatedTime string            `json:"createdTime,omitempty"`
-	ID          string            `json:"id,omitempty"`
-	Name        string            `json:"name,omitempty"`
-	Description string            `json:"description,omitempty"`
-	Parents     []string          `json:"parents,omitempty"`
-	Size        int64             `json:"size,string,omitempty"`
-	Revision    string            `json:"headRevisionId,omitempty"`
-	Properties  map[string]string `json:"properties,omitempty"`
+	MimeType     string            `json:"mimeType,omitempty"`
+	Trashed      bool              `json:"trashed,omitempty"`
+	CreatedTime  string            `json:"createdTime,omitempty"`
+	ModifiedTime string            `json:"modifiedTime,omitempty"`
+	ID           string            `json:"id,omitempty"`
+	Name         string            `json:"name,omitempty"`
+	Description  string            `json:"description,omitempty"`
+	Parents      []string          `json:"parents,omitempty"`
+	Size         int64             `json:"size,string,omitempty"`
+	Revision     string            `json:"headRevisionId,omitempty"`
+	Properties   map[string]string `json:"properties,omitempty"`
+	modifiedAge  time.Duration     // Age at the server's LIST observation, zero if unavailable.
 }
 
 func (s *driveStorage) writeFile(ctx context.Context, id string, f driveFile, payload []byte, covered func(driveFile) bool) error {
@@ -558,7 +560,7 @@ func (s *driveStorage) confirmFile(ctx context.Context, id, name string) (driveF
 	if len(parts) < 2 {
 		return driveFile{}, errDriveScope
 	}
-	entries, err := s.lookup(ctx, strings.Join(parts[:2], "/"), false) // Resolve a lost create by its unique name.
+	entries, err := s.lookup(ctx, strings.Join(parts[:2], "/"), false, false) // Resolve a lost create by its unique name.
 	if f := entries[flatten(name)].file; f != nil {
 		return *f, err
 	}
@@ -582,7 +584,7 @@ func (s *driveStorage) readFile(ctx context.Context, id, fields string) (driveFi
 	return f, err
 }
 
-func (s *driveStorage) lookup(ctx context.Context, path string, byID bool) (map[string]Entry, error) {
+func (s *driveStorage) lookup(ctx context.Context, path string, byID, measureAge bool) (map[string]Entry, error) {
 	dir, leaf, hasLeaf := strings.Cut(path, "/")
 	discovery := path == sessionsDir
 	if !discovery && dir != streamsDir || hasLeaf && !safeSessionID(leaf) || byID && !hasLeaf {
@@ -597,6 +599,9 @@ func (s *driveStorage) lookup(ctx context.Context, path string, byID bool) (map[
 	fields := "id,name,mimeType"
 	if discovery || hasLeaf {
 		fields += ",description,size,headRevisionId,properties"
+	}
+	if measureAge {
+		fields += ",modifiedTime,parents"
 	}
 	if discovery {
 		query += " and properties has { key='xdriveBank' and value='" + rawProtocol + "' }"
@@ -627,6 +632,9 @@ func (s *driveStorage) lookup(ctx context.Context, path string, byID bool) (map[
 			rest, under := strings.CutPrefix(f.Name, prefix)
 			if !under || f.Trashed || !driveIDPattern.MatchString(f.ID) || f.MimeType == "" || strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") {
 				continue
+			}
+			if measureAge {
+				f.modifiedAge = driveModifiedAge(clock.served, f.ModifiedTime)
 			}
 			name, suffix, _ := strings.Cut(rest, flatSeparator)
 			switch {
@@ -660,8 +668,16 @@ func (s *driveStorage) lookup(ctx context.Context, path string, byID bool) (map[
 	}
 }
 
+func driveModifiedAge(served time.Time, value string) time.Duration {
+	modified, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || served.IsZero() || modified.IsZero() || modified.After(served) {
+		return 0
+	}
+	return served.Sub(modified)
+}
+
 func (s *driveStorage) List(ctx context.Context, dir string) ([]Entry, error) {
-	entries, err := s.lookup(ctx, dir, false)
+	entries, err := s.lookup(ctx, dir, false, false)
 	maps.DeleteFunc(entries, func(_ string, e Entry) bool { return e.Name == "" })
 	return slices.Collect(maps.Values(entries)), err
 }
@@ -680,14 +696,20 @@ func (s *driveStorage) Delete(ctx context.Context, name string) error {
 }
 
 func (s *driveStorage) deleteBank(ctx context.Context, name, last string) error {
-	ids, err := s.lookup(ctx, name, true)
+	ids, err := s.lookup(ctx, name, true, false)
 	if err != nil {
 		return err
 	}
-	delete(ids, last)
+	return s.deleteBankIDs(ctx, ids, last)
+}
+
+func (s *driveStorage) deleteBankIDs(ctx context.Context, ids map[string]Entry, last string) error {
 	var deletes errgroup.Group
 	deletes.SetLimit(4)
 	for id := range ids {
+		if id == last {
+			continue
+		}
 		deletes.Go(func() error { return s.deleteID(ctx, id) })
 	}
 	if err := deletes.Wait(); err != nil || last == "" {
