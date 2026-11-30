@@ -41,14 +41,22 @@ func TestReservedSetupCreate(t *testing.T) {
 		posts, reads                                 int
 	}{
 		{name: "lost before commit", expectSuccess: true, posts: 2},
-		{name: "lost after commit", committed: true, expectSuccess: true, posts: 2, reads: 1,
-			confirmedParent: "benchmark-parent", confirmedGeneration: "read:-97"},
-		{name: "conflicting parent", committed: true, posts: 2, reads: 1,
-			confirmedParent: "different-parent", confirmedGeneration: "read:-97"},
-		{name: "conflicting generation", committed: true, posts: 2, reads: 1,
-			confirmedParent: "benchmark-parent", confirmedGeneration: "read:-98"},
-		{name: "conflicting media", committed: true, wrongMedia: true, posts: 2, reads: 1,
-			confirmedParent: "benchmark-parent", confirmedGeneration: "read:-97"},
+		{
+			name: "lost after commit", committed: true, expectSuccess: true, posts: 2, reads: 1,
+			confirmedParent: "benchmark-parent", confirmedGeneration: "read:-97",
+		},
+		{
+			name: "conflicting parent", committed: true, posts: 2, reads: 1,
+			confirmedParent: "different-parent", confirmedGeneration: "read:-97",
+		},
+		{
+			name: "conflicting generation", committed: true, posts: 2, reads: 1,
+			confirmedParent: "benchmark-parent", confirmedGeneration: "read:-98",
+		},
+		{
+			name: "conflicting media", committed: true, wrongMedia: true, posts: 2, reads: 1,
+			confirmedParent: "benchmark-parent", confirmedGeneration: "read:-97",
+		},
 		{name: "permission denied", denied: true, posts: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
