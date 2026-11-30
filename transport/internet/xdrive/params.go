@@ -67,15 +67,3 @@ func paramsFromConfig(c *Config) params {
 	}
 	return p
 }
-
-func paramsForStorage(c *Config, storage backend) params {
-	p := paramsFromConfig(c) // WAL backends retain the shared defaults.
-	if _, ok := storage.(*driveStorage); ok {
-		p.segmentBytes = capped(c.SegmentBytes, rawMaxFile, rawMaxFile)
-		p.concurrency = min(rawMaxBank, max(2, p.concurrency))
-		p.flushInterval = min(time.Second, max(25*time.Millisecond, millis(c.FlushIntervalMs, 100*time.Millisecond)))
-		p.minPollInterval = max(250*time.Millisecond, p.minPollInterval)
-		p.maxPollInterval = max(time.Second, p.minPollInterval, millis(c.MaxPollIntervalMs, time.Second))
-	}
-	return p
-}

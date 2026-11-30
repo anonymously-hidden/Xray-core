@@ -1,82 +1,81 @@
 # XDrive
 
 XDrive carries an ordered byte stream in each direction. Google Drive peers must
-use matching `XDRVRAW1` builds and share a private folder. Local, URL-template,
+use matching `XDRVRAW2` builds and share a private folder. Local, URL-template,
 and S3 backends use a write-ahead log.
 
 ## Google Drive sessions
 
-The client creates **one announcement**. Its description is `XDRVRAW1/<depth>`;
-its media body is the first application write (up to 64 KiB). If no write arrives
-within 250 ms, the client announces with an empty body. The listener reads the
-announced revision, clears the body, and marks the announcement accepted.
+Each sender creates **100 reusable files** on its first application write. Slot
+zero contains the bytes collected during the first 100 ms, up to 512 KiB. The
+other 99 start with random padding and a `read:` description for the preceding
+lap. The client watches for the reverse bank as soon as its first write arrives.
+The server discovers sessions by listing the tagged uplink slot zero every
+100 ms; there is no separate announcement. Each receiver allows 200 ms after
+discovering the peer's bank before reading it. Each direction can start before
+all 100 files are visible.
 
-**Only the server creates data files or deletes files.** Each direction has at
-most four reusable files, named by session, direction, and slot. After admission
-the server prepares empty slots in both directions so the first reply on a slot
-can update an existing file. Folder-scoped listings supply slot IDs, publication
-metadata, and receipts; the server checks slot IDs against the ones it created.
-
-| Drive setting | Default | Meaning |
-|---|---:|---|
-| `concurrency` | 4 | Slots per direction. The client announces a depth between 2 and 4. |
-| `flushIntervalMs` | 100 ms | Local flush interval, bounded to 25–1,000 ms. Short writes do not wait for a full file. |
-| `segmentBytes` | 2 MiB | Maximum payload per publication, up to 2 MiB. |
+Drive uses a fixed 100 ms flush and poll clock. `concurrency`, `flushIntervalMs`,
+`pollIntervalMs`, `maxPollIntervalMs`, and `segmentBytes` do not override this
+protocol. Its segment limit is adaptive; `sessionTtlSeconds` still governs
+admission and abandoned-session collection.
 
 ## Data, recovery, and close
 
-* **Media is exactly the application payload.** Sequence numbers and read receipts
-  live in Drive descriptions. There is no XDrive frame header, checksum, heartbeat
-  payload, or FIN record.
-* On an active connection the reader can fetch the first 64 KiB of the next
-  publication directly from a known slot, regardless of the previous file's size.
-  It checks the sequence in the HTTP `Content-Type`, the total size, and the bytes
-  returned. It delivers a validated prefix in order, before waiting for a listing.
-  If more bytes remain, it matches the slot ID, sequence, media type, and size in
-  Drive metadata and reads the remaining bytes from that revision, starting at the
-  end of the prefix. A stale sequence or an incomplete prefix delivers no bytes.
-* A scoped listing supplies the file ID, size, and `headRevisionId` for the general read path. The reader
-  downloads that exact revision with `revisions.get?alt=media`. Successors can be
-  fetched concurrently, but bytes are delivered in sequence. If a read stalls
-  for five seconds at the head, it can resume on another connection. Large
-  remaining spans use two byte ranges. A full `200` response to a range request
-  is accepted by skipping the already delivered prefix of the **same revision**.
-* After ordered receipt, one multipart `PATCH` sets `read:<sequence>` and replaces
-  the media with zero bytes. The sender must see that exact receipt and finish its
-  own publication before reusing the slot. A lost create reply is resolved by
-  scoped name lookup; an ambiguous mutation is confirmed rather than replayed.
-* A closing client flushes its writes, waits for their receipts, then marks the
-  announcement closed. If the server initiates close, an announcement property
-  asks the client to drain. **The server deletes the data files, then the
-  announcement last.** The client checks a missing announcement by ID before
-  reporting EOF. The listener also sweeps abandoned sessions by scope.
+| Drive description | Media body | Receiver action |
+|---|---|---|
+| `data:N` | Exact application bytes | Deliver in order, then acknowledge. |
+| `heartbeat:N` | 100–1,000 random bytes | Read and discard, then acknowledge. |
+| `read:N` | Fresh 100–1,000 random bytes | Receipt for publication `N`; never deliver. |
+
+On each unpaused tick a sender publishes to slot `N mod 100`, even if it has
+no application bytes. A folder-scoped listing supplies the description, file
+ID, size, and revision. The reader retries a missing sequence even when later
+uploads are visible. It streams media directly from the listed revision and
+resumes an interrupted read at the first undelivered byte of that revision.
+After ordered consumption, one multipart update writes the receipt and replaces
+the media. Slot reuse requires both the exact receipt and completed upload.
+
+Both data and heartbeat receipts feed the sender's clock. The segment limit
+starts at 512 KiB, grows in 128 KiB steps up to 2 MiB for receipts within one
+second, and halves (down to 512 KiB) for receipts over two seconds. If the
+oldest outstanding publication reaches four seconds, new uploads pause until
+the peer catches up. When a later upload or receipt overtakes an earlier one,
+the sender holds for 300 ms after the last observed gap. Missed ticks are not
+replayed as a burst.
+
+On close, each peer drains application data, waits for receipts and bank setup,
+then sets its own close property on uplink slot zero. There is no media FIN.
+The server deletes both banks, uplink slot zero last, and sweeps abandoned
+sessions. Closing a client before its first write creates no files.
 
 ## Request budget
 
-Each process spaces Drive request starts at least **125 ms apart from startup**,
-including setup, discovery, media, OAuth refresh, retries, and cleanup. Deletes
-reserve at least 200 ms before the next start. In-flight calls can overlap. A
-throttled profile honors `Retry-After` and slows further. Drive's
+Each process spaces Drive request starts from its first call: one start per
+one-sixth of a 100 ms tick (about 16.7 ms), shared by setup, discovery, media,
+receipts, OAuth refresh, retries, and cleanup. In-flight calls can overlap.
+Polling does not queue missed listings. Request admission, network latency, and
+Drive quota backoff can delay a scheduled operation. A throttled profile honors
+`Retry-After` and slows further. Drive's
 [per-method quotas](https://developers.google.com/workspace/drive/api/guides/quotas)
-and traffic from other programs also affect the account. Idle peers back off
-directory polling instead of publishing empty data.
+and traffic from other programs also affect the account.
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The current count is **2,090** after repository formatting. The inventory counts
+The current count is **2,071** after repository formatting. The inventory counts
 the three implementation files in full plus their integration code. Ranges are
 inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 661 |
+| `drive.go` | whole file | 651 |
 | `client.go` | whole file | 409 |
 | `conn.go` | 8, 30, 58–64, 125–153, 155–164 | 48 |
-| `xdrive.go` | 4, 9–10, 12, 112–145, 154–158, 164–167, 187–188, 220–280, 282–312, 314–332, 334–375 | 202 |
-| `params.go` | 71–81 | 11 |
+| `xdrive.go` | 4, 9, 12, 112–145, 154–158, 164–167, 186–188, 197–222, 224–276, 278–292, 294–325, 327–345, 347–388 | 236 |
+| `params.go` |  | 0 |
 | `storage.go` | 10, 20–25, 29–34, 45–78 | 47 |
 | `storage_lease.go` | whole file | 58 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 629 |
-| **Total** | | **2090** |
+| `raw.go` | whole file | 597 |
+| **Total** | | **2071** |

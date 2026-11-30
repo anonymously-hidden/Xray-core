@@ -22,6 +22,7 @@ import (
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -30,7 +31,7 @@ const (
 	driveMaxAttempts    = 8
 	driveTimeout        = time.Minute
 	driveReconnectGrace = 45 * time.Second
-	driveRequestSpacing = time.Second / 8 // Per process, including setup, discovery, retries and cleanup.
+	driveRequestSpacing = rawTick / 6 // Share each tick between discovery, polling, media, receipts and setup.
 	driveInitialBackoff = 200 * time.Millisecond
 	driveMaxBackoff     = 8 * time.Second
 	cleanupRetryDelay   = 2 * time.Second
@@ -261,7 +262,7 @@ func (s *driveStorage) pressure(now time.Time) time.Duration {
 	return s.coolDelay >> max(0, now.Sub(s.coolUntil)/time.Minute) // Halve per quota-free minute under mu.
 }
 
-func (s *driveStorage) pace(ctx context.Context, interval time.Duration) error {
+func (s *driveStorage) pace(ctx context.Context) error {
 	for {
 		if delay := -s.sinceCooldown(time.Time{}); delay > 0 && sleepContext(ctx, delay) != nil {
 			return ctx.Err()
@@ -274,7 +275,7 @@ func (s *driveStorage) pace(ctx context.Context, interval time.Duration) error {
 		now := time.Now()
 		ready := !now.Before(s.coolUntil)
 		if ready && err == nil {
-			nextDriveStart = now.Add(interval + s.pressure(now)/40)
+			nextDriveStart = now.Add(driveRequestSpacing + s.pressure(now)/40)
 		}
 		s.mu.Unlock()
 		<-driveStarts
@@ -298,13 +299,13 @@ func multipartBody(metadata, data []byte, mediaType string) ([]byte, string) {
 	}
 }
 
-func (s *driveStorage) admit(ctx context.Context, interval time.Duration) (string, error) {
+func (s *driveStorage) admit(ctx context.Context) (string, error) {
 	if err := sendUntil(ctx, s.tokenLock, struct{}{}, nil, nil); err != nil {
 		return "", err
 	}
 	defer func() { <-s.tokenLock }()
 	for {
-		if err := s.pace(ctx, interval); err != nil {
+		if err := s.pace(ctx); err != nil {
 			return "", err
 		}
 		if cached := s.oauth.Load(); cached != nil && (isAuthError(cached.err) || time.Now().Before(cached.expires)) {
@@ -339,15 +340,9 @@ func (s *driveStorage) sinceCooldown(last time.Time) time.Duration {
 	return min(time.Since(last), time.Since(s.coolUntil))
 }
 
-func (s *driveStorage) cadence(tick time.Duration) time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return max(tick, s.pressure(time.Now())/8) // Budget five requests per tick after throttling.
-}
-
 var (
 	errSessionInUse = errors.New("session is live or already being collected")
-	errDriveScope   = errors.New("Drive file does not belong to the announced session")
+	errDriveScope   = errors.New("unexpected Drive slot identity or metadata")
 	errDriveRange   = errors.New("Drive range not yet available")
 	driveStatusErrs = map[int]error{http.StatusNotFound: errNotFound, http.StatusRequestedRangeNotSatisfiable: errDriveRange}
 )
@@ -362,11 +357,7 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 	unauthorized := 0
 	send := func() (bool, error) {
 		defer func() { <-permits }()
-		interval := driveRequestSpacing
-		if method == http.MethodDelete {
-			interval = 200 * time.Millisecond
-		}
-		token, err := s.admit(ctx, interval)
+		token, err := s.admit(ctx)
 		if err != nil {
 			_, retry := err.(tokenRetry) // No file request has been sent yet.
 			return retry, err
@@ -474,9 +465,9 @@ func (s *driveStorage) commitFile(ctx context.Context, id string, f driveFile, p
 	lane, target, typ := metadataLane, filesURL+path, "application/json"
 	if payload != nil {
 		target = uploadURL + path + "&uploadType=multipart"
-		if len(payload) > 0 {
+		if !strings.HasPrefix(f.Description, "read:") {
 			lane = mediaLane
-		} // Tiny clears do not queue behind bulk uploads.
+		} // Receipts and initial padding do not queue behind bulk uploads.
 		md, typ = multipartBody(md, payload, cmp.Or(f.MimeType, "application/octet-stream"))
 	}
 	data, err := s.request(ctx, lane, method, target, typ, md, 4096, nil)
@@ -499,8 +490,7 @@ func (s *driveStorage) commitFile(ctx context.Context, id string, f driveFile, p
 		cancel()
 		if e == nil && (f.Name == "" || stored.Name == f.Name) {
 			exact := f.Description != "" && stored.Description == f.Description
-			draining := f.Properties["xdriveClosing"] == "1" && stored.Properties["xdriveClosing"] == "1"
-			if exact || draining || covered != nil && covered(stored) {
+			if exact || covered != nil && covered(stored) {
 				return cmp.Or(id, stored.ID), nil
 			}
 		}
@@ -522,7 +512,7 @@ func (s *driveStorage) confirmFile(ctx context.Context, id, name string) (driveF
 	if len(parts) < 2 {
 		return driveFile{}, errDriveScope
 	}
-	entries, err := s.lookup(ctx, strings.Join(parts[:2], "/"), true, name) // Resolve a lost create by its unique name.
+	entries, err := s.lookup(ctx, strings.Join(parts[:2], "/"), false) // Resolve a lost create by its unique name.
 	if f := entries[flatten(name)].file; f != nil {
 		return *f, err
 	}
@@ -546,31 +536,24 @@ func (s *driveStorage) readFile(ctx context.Context, id, fields string) (driveFi
 	return f, err
 }
 
-func (s *driveStorage) lookup(ctx context.Context, path string, cleanup bool, announcement ...string) (map[string]Entry, error) {
+func (s *driveStorage) lookup(ctx context.Context, path string, byID bool) (map[string]Entry, error) {
 	dir, leaf, hasLeaf := strings.Cut(path, "/")
-	validDir := dir == sessionsDir || dir == streamsDir
-	if !validDir || hasLeaf != cleanup || cleanup && (leaf == "" || strings.ContainsAny(leaf, "/"+flatSeparator)) {
+	discovery := path == sessionsDir
+	if !discovery && dir != streamsDir || hasLeaf && !safeSessionID(leaf) || byID && !hasLeaf {
 		return nil, errDriveScope
 	}
-	flat, quote := flatten(path), driveQueryEscapes.Replace
-	prefix := flat + flatSeparator
-	query, children := "name = '"+quote(flat)+"'", "name contains '"+quote(prefix)+"'"
-	switch {
-	case !cleanup:
-		query = children
-	case dir == streamsDir:
-		query += " or " + children
+	if discovery {
+		path = streamsDir
 	}
-	var companion string
-	if len(announcement) != 0 {
-		companion = flatten(announcement[0])
-		query += " or name = '" + quote(companion) + "'"
-	}
+	quote := driveQueryEscapes.Replace
+	prefix := flatten(path) + flatSeparator
+	query := "name contains '" + quote(prefix) + "'"
 	fields := "id,name,mimeType"
-	if path == sessionsDir || cleanup {
+	if discovery || hasLeaf {
 		fields += ",description,size,headRevisionId,properties"
 	}
-	if path == sessionsDir {
+	if discovery {
+		query += " and properties has { key='xdriveBank' and value='" + rawProtocol + "' }"
 		fields += ",createdTime"
 	}
 	q := url.Values{
@@ -591,36 +574,36 @@ func (s *driveStorage) lookup(ctx context.Context, path string, cleanup bool, an
 			return nil, err
 		case page.IncompleteSearch || seen[page.NextPageToken]:
 			return nil, errors.New("incomplete or repeated Drive listing page")
-		case path == sessionsDir && len(page.Files) != 0 && clock.served.IsZero():
+		case discovery && len(page.Files) != 0 && clock.served.IsZero():
 			return nil, errors.New("missing Drive listing date")
 		}
 		for _, f := range page.Files {
 			rest, under := strings.CutPrefix(f.Name, prefix)
+			if !under || f.Trashed || !driveIDPattern.MatchString(f.ID) || f.MimeType == "" || strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") {
+				continue
+			}
+			name, suffix, _ := strings.Cut(rest, flatSeparator)
 			switch {
-			case f.Trashed || f.MimeType == "" || strings.HasPrefix(f.MimeType, "application/vnd.google-apps."):
-			case cleanup && (f.Name == flat || dir == streamsDir && under || companion != "" && f.Name == companion):
-				if dir == sessionsDir && len(entries) != 0 {
-					return nil, errors.New("multiple Drive files have the requested name")
+			case discovery:
+				if !safeSessionID(name) || suffix != uplinkDir+"~s0" || f.Properties["xdriveBank"] != rawProtocol {
+					continue
 				}
-				key := f.ID
-				if companion != "" {
-					key = f.Name
-					if _, duplicate := entries[key]; duplicate {
-						return nil, errDriveScope
-					}
-				}
-				entries[key] = Entry{Name: f.Name, file: &f}
-			case path == streamsDir && under && f.ID != "":
-				name, _, _ := strings.Cut(rest, flatSeparator)
-				entries[name] = Entry{Name: name}
-			case path == sessionsDir && under && !strings.Contains(rest, flatSeparator):
 				created, err := time.Parse(time.RFC3339Nano, f.CreatedTime)
-				if _, duplicate := entries[rest]; duplicate || err != nil || f.ID == "" {
-					entries[rest] = Entry{} // Keep the name ineligible on subsequent pages.
+				if _, duplicate := entries[name]; duplicate || err != nil {
+					entries[name] = Entry{} // Keep the name ineligible on subsequent pages.
 					continue
 				}
 				created = clock.observed.Add(-max(0, clock.served.Sub(created)))
-				entries[rest] = Entry{Name: rest, created: created, file: &f}
+				entries[name] = Entry{Name: name, created: created, file: &f}
+			case !hasLeaf:
+				entries[name] = Entry{Name: name}
+			case byID:
+				entries[f.ID] = Entry{Name: f.Name, file: &f}
+			default:
+				if _, duplicate := entries[f.Name]; duplicate {
+					return nil, errDriveScope
+				}
+				entries[f.Name] = Entry{Name: f.Name, file: &f}
 			}
 		}
 		if page.NextPageToken == "" {
@@ -647,15 +630,22 @@ func (s *driveStorage) deleteID(ctx context.Context, id string) error {
 }
 
 func (s *driveStorage) Delete(ctx context.Context, name string) error {
+	return s.deleteBank(ctx, name, "")
+}
+
+func (s *driveStorage) deleteBank(ctx context.Context, name, last string) error {
 	ids, err := s.lookup(ctx, name, true)
 	if err != nil {
 		return err
 	}
-	delete(ids, "")
+	delete(ids, last)
+	var deletes errgroup.Group
+	deletes.SetLimit(4)
 	for id := range ids {
-		if err := s.deleteID(ctx, id); err != nil {
-			return err
-		}
+		deletes.Go(func() error { return s.deleteID(ctx, id) })
 	}
-	return nil
+	if err := deletes.Wait(); err != nil || last == "" {
+		return err
+	}
+	return s.deleteID(ctx, last)
 }

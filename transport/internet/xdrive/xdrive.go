@@ -130,9 +130,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	if err != nil {
 		return nil, err
 	}
-	p := paramsForStorage(config, storage)
+	p := paramsFromConfig(config)
 	if drive, ok := storage.(*driveStorage); ok {
-		return newRawConn(context.Background(), drive, p, session, announceName(session, time.Now()), "", nil, release), nil
+		return newRawConn(context.Background(), drive, p.sessionTTL, session, "", release), nil
 	}
 
 	wal := storage.(Storage)
@@ -183,7 +183,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 		cancel:        cancel,
 		storage:       storage,
 		addConn:       addConn,
-		params:        paramsForStorage(config, storage.backend),
+		params:        paramsFromConfig(config),
 		handled:       make(map[string]time.Time),
 		announcements: make(map[string]seenAnnouncement),
 	}
@@ -195,6 +195,10 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 }
 
 func (l *Listener) acceptLoop(logCtx context.Context) {
+	if drive, ok := l.storage.backend.(*driveStorage); ok {
+		l.acceptBanks(logCtx, drive)
+		return
+	}
 	delay := l.minPollInterval
 	active := time.Now()
 	for {
@@ -239,7 +243,7 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 		expires := a.first.Add(l.sessionTTL)
 		_, handled := l.handled[id]
 		if !handled && time.Now().Before(expires) {
-			conn, err := l.accept(logCtx, id, listed, expires)
+			conn, err := l.accept(logCtx, id, expires)
 			if err != nil && !a.warned {
 				errors.LogWarningInner(logCtx, err, "failed to read the announcement of session ", id)
 				a.warned = true
@@ -254,14 +258,6 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 		l.announcements[listed.Name] = a
 		if handled {
 			l.handled[id] = now
-			if listed.file != nil {
-				sharedMu.Lock()
-				live := l.storage.sessions[id] > 0
-				sharedMu.Unlock()
-				if live || now.Before(expires) {
-					continue
-				}
-			}
 		}
 		discard = append(discard, name)
 	}
@@ -279,7 +275,7 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 	return accepted, nil
 }
 
-func (l *Listener) accept(logCtx context.Context, id string, listed Entry, expires time.Time) (*Conn, error) {
+func (l *Listener) accept(logCtx context.Context, id string, expires time.Time) (*Conn, error) {
 	storage, release, err := l.storage.session(id)
 	if err != nil {
 		return nil, nil // Another listener owns the cleanup lease.
@@ -287,28 +283,45 @@ func (l *Listener) accept(logCtx context.Context, id string, listed Entry, expir
 	l.idle.Delete(id)
 	admit, cancel := context.WithDeadline(l.ctx, expires)
 	defer cancel()
-	if drive, ok := storage.(*driveStorage); ok {
-		p := l.params
-		f := listed.file
-		suffix, hello := strings.CutPrefix(f.Description, rawProtocol+"/")
-		p.concurrency, _ = strconv.Atoi(suffix)
-		if hello && p.concurrency >= 2 && p.concurrency <= rawMaxBank && f.Size >= 0 && f.Size <= 64<<10 {
-			initial := make(rawBuffer, 0, f.Size)
-			err = drive.readRaw(admit, *f, 0, nil, initial.collect)
-			if err == nil {
-				err = drive.writeFile(admit, f.ID, driveFile{Description: rawAccepted}, []byte{}, nil)
-			}
-			if err == nil && admit.Err() == nil && time.Now().Before(expires) {
-				errors.LogInfo(logCtx, "accepted session ", id)
-				return newRawConn(l.ctx, drive, p, id, sessionsDir+"/"+listed.Name, f.ID, initial, release), nil
-			}
-		}
-	} else if admit.Err() == nil && time.Now().Before(expires) {
+	if admit.Err() == nil && time.Now().Before(expires) {
 		errors.LogInfo(logCtx, "accepted session ", id)
 		return newConn(l.ctx, storage.(Storage), downlinkPrefix(id), uplinkPrefix(id), l.params, true, release), nil
 	}
 	release()
 	return nil, err
+}
+
+func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
+	tick := time.NewTicker(rawTick)
+	defer tick.Stop()
+	for l.ctx.Err() == nil {
+		entries, err := drive.List(l.ctx, sessionsDir) // Lists the first uplink data slots.
+		if err != nil && !isAuthError(err) {
+			errors.LogWarningInner(logCtx, err, "failed to discover Drive sessions")
+		}
+		now := time.Now()
+		for _, entry := range entries {
+			id, f := entry.Name, entry.file
+			if f.Description != "data:0" || f.Size <= 0 || f.Size > rawMinFile || !now.Before(entry.created.Add(l.sessionTTL)) {
+				continue
+			}
+			if _, seen := l.handled[id]; seen {
+				l.handled[id] = now
+				continue
+			}
+			storage, release, err := l.storage.session(id)
+			if err == nil {
+				l.idle.Delete(id)
+				l.handled[id] = now
+				errors.LogInfo(logCtx, "accepted session ", id)
+				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, f.ID, release))
+			}
+		}
+		maps.DeleteFunc(l.handled, func(_ string, last time.Time) bool { return now.Sub(last) > 2*l.sessionTTL })
+		if waitContext(l.ctx, tick.C) != nil {
+			return
+		}
+	}
 }
 
 func (l *Listener) drop(logCtx context.Context, names []string) {
