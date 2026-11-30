@@ -19,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
+	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
@@ -32,11 +33,11 @@ var (
 )
 
 type serviceTransport struct {
-	ctx             context.Context // Owns the sockets opened by this transport.
-	cancel          context.CancelFunc
-	plain, parallel *http.Transport
-	h1Hosts         *sync.Map // Hosts observed negotiating HTTP/1 on the single-connection transport.
-	secure          interface {
+	ctx     context.Context // Owns the sockets opened by this transport.
+	cancel  context.CancelFunc
+	plain   *http.Transport // Plain HTTP and parallel HTTP/1 after ALPN discovery.
+	h1Hosts *sync.Map       // Hosts observed negotiating HTTP/1 on the single-connection transport.
+	secure  interface {
 		http.RoundTripper
 		CloseIdleConnections()
 	}
@@ -58,11 +59,13 @@ func (t *serviceTransport) roundTrip(r *http.Request, release func()) (*http.Res
 	next := t.secure
 	if r.URL.Scheme != "https" {
 		next = t.plain
-	} else if _, known := t.h1Hosts.Load(r.URL.Host); t.parallel != nil && known {
-		next = t.parallel
+	} else if t.h1Hosts != nil {
+		if _, known := t.h1Hosts.Load(r.URL.Host); known {
+			next = t.plain
+		}
 	}
 	ctx, cancel := context.WithCancelCause(r.Context())
-	alive := t.watch(ctx, cancel)
+	alive, watch := t.watch(ctx, cancel)
 	r = r.Clone(ctx)
 	utils.TryDefaultHeadersWith(r.Header, "fetch")
 	upload := func(body io.ReadCloser, err error) (io.ReadCloser, error) {
@@ -75,58 +78,57 @@ func (t *serviceTransport) roundTrip(r *http.Request, release func()) (*http.Res
 	if getBody := r.GetBody; getBody != nil {
 		r.GetBody = func() (io.ReadCloser, error) { return upload(getBody()) }
 	}
-	var body io.ReadCloser // The response owns the lease; a failed RoundTrip has no body.
-	finish := sync.OnceValue(func() error {
-		defer release()
-		defer cancel(nil)
-		return common.Close(body)
-	})
 	resp, err := next.RoundTrip(r)
 	if err != nil {
-		finish()
-		if context.Cause(ctx) == errStalled {
-			return nil, errStalled
-		}
-		return nil, err
+		watch.Close()
+		cancel(err)
+		release()
+		return nil, context.Cause(ctx)
 	}
-	if next == t.secure && t.parallel != nil && resp.ProtoMajor == 1 {
+	if next == t.secure && t.h1Hosts != nil && resp.ProtoMajor == 1 {
 		t.h1Hosts.Store(r.URL.Host, true)
 	}
 	alive()
-	body = resp.Body
-	resp.Body = &progressBody{Reader: body, alive: alive, ctx: ctx, close: finish}
+	body := resp.Body
+	resp.Body = &progressBody{Reader: body, alive: alive, ctx: ctx, close: sync.OnceValue(func() error {
+		defer release()
+		defer cancel(nil)
+		defer watch.Close()
+		return body.Close()
+	})}
 	return resp, nil
 }
 
-func (t *serviceTransport) watch(ctx context.Context, cancel context.CancelCauseFunc) func() {
-	rescue, _ := ctx.Value(spanRescueKey{}).(func() bool)
-	gap := t.stall
-	if rescue != nil {
-		gap = min(gap, 5*time.Second)
-	}
+func (t *serviceTransport) watch(ctx context.Context, cancel context.CancelCauseFunc) (func(), *task.Periodic) {
+	read, _ := ctx.Value(mediaReadKey{}).(*mediaRead)
 	start := time.Now()
 	var progress atomic.Int64
-	go func() {
-		for delay := gap; sleepContext(ctx, delay) == nil; {
-			idle := time.Since(start) - time.Duration(progress.Load())
-			if idle >= t.stall || idle >= gap && rescue != nil && rescue() {
-				cancel(errStalled)
-				return
+	watch := new(task.Periodic)
+	watch.Execute = func() error {
+		idle := time.Since(start) - time.Duration(progress.Load())
+		left := t.stall - idle
+		if read != nil && read.head != nil {
+			head := 5 * time.Second
+			if isClosedChan(read.head) && !read.store.cooling() {
+				head -= idle
 			}
-			delay = gap - idle
-			if delay <= 0 {
-				delay = min(gap, t.stall-idle)
-			}
+			left = min(left, head)
 		}
-	}()
-	return func() { progress.Store(int64(time.Since(start))) }
+		if left <= 0 {
+			cancel(errStalled)
+			return errStalled
+		}
+		watch.Interval = left
+		return ctx.Err()
+	}
+	watch.Start()
+	return func() { progress.Store(int64(time.Since(start))) }, watch
 }
 
 func (t *serviceTransport) CloseIdleConnections() {
 	t.plain.CloseIdleConnections()
-	t.secure.CloseIdleConnections()
-	if t.parallel != nil {
-		t.parallel.CloseIdleConnections()
+	if t.secure != t.plain {
+		t.secure.CloseIdleConnections()
 	}
 }
 
@@ -192,10 +194,8 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 	config, _ := streamSettings.ProtocolSettings.(*Config)
 	period := config.GetXmux().GetHKeepAlivePeriod()
 	h3KeepAlive := time.Duration(max(period, 0)) * time.Second
-	clientTLS := tls.Client
-	if fp := tls.GetFingerprint(tlsConfig.Fingerprint); fp != nil {
-		clientTLS = func(c net.Conn, cfg *gotls.Config) net.Conn { return tls.UClient(c, cfg, fp) }
-	}
+	h1Only := slices.Equal(tlsConfig.NextProtocol, []string{"http/1.1"})
+	fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint)
 	dialTCP := func(secure bool) func(context.Context, string, string) (net.Conn, error) {
 		return serviceDial(connCtx, streamSettings, func(ctx context.Context, raw net.Conn, host net.Destination) (net.Conn, error) {
 			closeSocket := sync.OnceValue(raw.Close)
@@ -204,10 +204,20 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 			if !secure {
 				return conn, nil
 			}
-			tlsConn := clientTLS(conn, tlsConfig.GetTLSConfig(tls.WithDestination(host))).(tls.Interface)
+			cfg := tlsConfig.GetTLSConfig(tls.WithDestination(host))
+			var tlsConn tls.Interface
+			if fingerprint != nil {
+				tlsConn = tls.UClient(conn, cfg, fingerprint).(*tls.UConn)
+			} else {
+				tlsConn = tls.Client(conn, cfg).(*tls.Conn)
+			}
+			handshake := tlsConn.HandshakeContext
+			if uconn, ok := tlsConn.(*tls.UConn); ok && h1Only {
+				handshake = uconn.WebsocketHandshakeContext
+			}
 			ctx, cancel := context.WithTimeout(ctx, stall)
 			defer cancel()
-			if err := tlsConn.HandshakeContext(ctx); err != nil {
+			if err := handshake(ctx); err != nil {
 				conn.Close()
 				return nil, err
 			}
@@ -218,7 +228,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 		DialContext: dialTCP(false), IdleConnTimeout: net.ConnIdleTimeout,
 		MaxIdleConnsPerHost: maxConns, MaxIdleConns: maxConns, MaxConnsPerHost: maxConns,
 	}
-	t := &serviceTransport{ctx: connCtx, cancel: cancel, plain: plain, h1Hosts: h1Hosts, stall: stall}
+	t := &serviceTransport{ctx: connCtx, cancel: cancel, plain: plain, secure: plain, stall: stall}
 	defer context.AfterFunc(connCtx, t.CloseIdleConnections)
 	if !slices.Equal(tlsConfig.NextProtocol, []string{http3.NextProtoH3}) { // Mixed ALPN uses TCP.
 		h2 := &http.HTTP2Config{SendPingTimeout: 1500 * time.Millisecond, PingTimeout: 2500 * time.Millisecond}
@@ -230,16 +240,12 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 		if period != 0 {
 			h2.SendPingTimeout = h3KeepAlive
 		}
-		t.parallel = plain.Clone()
-		t.parallel.DialTLSContext, t.parallel.ForceAttemptHTTP2, t.parallel.HTTP2 = dialTCP(true), true, h2
-		if slices.Equal(tlsConfig.NextProtocol, []string{"http/1.1"}) {
-			// No multiplexing to discover: concurrent requests need separate connections from the first dial.
-			t.secure, t.parallel = t.parallel, nil
-			return &http.Client{Transport: t}
+		plain.DialTLSContext, plain.ForceAttemptHTTP2, plain.HTTP2 = dialTCP(true), true, h2
+		if !h1Only {
+			secure := plain.Clone()
+			secure.MaxConnsPerHost = 1 // Discover multiplexing; explicit H1 can use parallel sockets immediately.
+			t.secure, t.h1Hosts = secure, h1Hosts
 		}
-		primary := t.parallel.Clone()
-		primary.MaxConnsPerHost = 1
-		t.secure = primary
 		return &http.Client{Transport: t}
 	}
 	quicParams := cmp.Or(streamSettings.QuicParams, &internet.QuicParams{}) // Empty BBR profile selects standard.
@@ -282,17 +288,14 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 				closers.Close()
 				return nil, err
 			}
-			stopConn := context.AfterFunc(connCtx, func() { qconn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
-			context.AfterFunc(qconn.Context(), func() {
-				stopConn()
-				closers.Close()
-			})
+			context.AfterFunc(qconn.Context(), func() { closers.Close() })
 			congestion.UseConfigured(qconn, quicParams.Congestion, quicParams.BbrProfile)
 			return qconn, nil
 		})
 		return dialQUIC(ctx, "udp", addr)
 	}
 	t.secure = h3
+	context.AfterFunc(connCtx, func() { h3.Close() }) // HTTP/3 owns all active QUIC connections.
 	return &http.Client{Transport: t}
 }
 
@@ -340,7 +343,7 @@ func (p *connPool) charge(r *http.Request) (*connLane, int64) {
 	}
 	p.next = (best + 1) % len(p.lanes)
 	lane := &p.lanes[best]
-	if read != nil {
+	if read != nil && len(p.lanes) > 1 {
 		read.lane, read.stalled = lane, nil
 	}
 	lane.pending.Add(work)

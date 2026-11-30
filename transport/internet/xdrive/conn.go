@@ -126,7 +126,7 @@ func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closing)
 		if s, ok := c.writer.(*rawStream); ok {
-			s.stopWriting()
+			s.inputStop.Close()
 		}
 		c.readDeadline.stop()
 		c.writeDeadline.stop()
@@ -154,9 +154,6 @@ func (c *Conn) Close() error {
 
 func (c *Conn) closeOrdered() error {
 	defer c.onClose()
-	if s, ok := c.writer.(*rawStream); ok {
-		return s.Close()
-	}
 	err := c.writer.Close()
 	defer c.reader.wait()
 	c.fail(nil)
@@ -192,78 +189,47 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// pipeDeadline is a deadline whose wait channel closes when it passes. Setting
-// a new time re-arms it, so a call already waiting on the channel sees the
-// change.
 type pipeDeadline struct {
-	mu      sync.Mutex
-	timer   *time.Timer
-	cancel  chan struct{}
-	gen     uint64
-	stopped bool
+	mu     sync.Mutex
+	timer  *time.Timer
+	cancel chan struct{} // nil after Close
 }
 
-func newPipeDeadline() *pipeDeadline {
-	return &pipeDeadline{cancel: make(chan struct{})}
-}
-
-func (d *pipeDeadline) set(t time.Time) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.stopped {
-		return
-	}
-
-	if d.timer != nil {
-		// Stop does not join a callback that has already started; gen makes
-		// that callback skip its close, so a channel is closed at most once.
-		d.timer.Stop()
-		d.timer = nil
-		d.gen++
-	}
-
-	closed := isClosedChan(d.cancel)
-	if t.IsZero() {
-		if closed {
-			d.cancel = make(chan struct{})
-		}
-		return
-	}
-	if dur := time.Until(t); dur > 0 {
-		if closed {
-			d.cancel = make(chan struct{})
-		}
-		cancel, gen := d.cancel, d.gen
-		d.timer = time.AfterFunc(dur, func() {
-			d.mu.Lock()
-			if d.gen == gen {
-				close(cancel)
-			}
-			d.mu.Unlock()
-		})
-		return
-	}
-	if !closed {
-		close(d.cancel)
-		d.gen++
-	}
-}
-
-func (d *pipeDeadline) stop() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.timer != nil {
-		d.timer.Stop()
-		d.timer = nil
-	}
-	d.gen++ // an in-flight callback must not close a channel reused later
-	d.stopped = true
-}
-
-func (d *pipeDeadline) wait() chan struct{} {
+func newPipeDeadline() *pipeDeadline { return &pipeDeadline{cancel: make(chan struct{})} }
+func (d *pipeDeadline) wait() <-chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.cancel
+}
+func (d *pipeDeadline) stop()           { d.reset(time.Time{}, true) }
+func (d *pipeDeadline) set(t time.Time) { d.reset(t, false) }
+func (d *pipeDeadline) reset(t time.Time, stop bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cancel == nil {
+		return
+	}
+	if d.timer != nil && !d.timer.Stop() {
+		<-d.cancel // The callback closes the channel without taking this lock.
+	}
+	d.timer = nil
+	delay := time.Until(t)
+	switch {
+	case stop:
+		d.cancel = nil
+	case !t.IsZero() && delay <= 0:
+		if !isClosedChan(d.cancel) {
+			close(d.cancel)
+		}
+	default:
+		if isClosedChan(d.cancel) {
+			d.cancel = make(chan struct{})
+		}
+		if !t.IsZero() {
+			ch := d.cancel
+			d.timer = time.AfterFunc(delay, func() { close(ch) })
+		}
+	}
 }
 
 func isClosedChan(c <-chan struct{}) bool {

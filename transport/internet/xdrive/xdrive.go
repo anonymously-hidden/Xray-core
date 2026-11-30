@@ -125,14 +125,14 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		return nil, err
 	}
 	session := newSessionID()
-	storage, release, err := root.session(session)
-	root.release("")
+	storage, release, err := root.session(session, clientLease)
+	root.release("", 0)
 	if err != nil {
 		return nil, err
 	}
 	p := paramsFromConfig(config)
 	if drive, ok := storage.(*driveStorage); ok {
-		return newRawConn(context.Background(), drive, p.sessionTTL, session, nil, release), nil
+		return newRawStream(context.Background(), drive, p.sessionTTL, session, nil, release).Conn, nil
 	}
 
 	wal := storage.(Storage)
@@ -151,7 +151,7 @@ type Listener struct {
 	addConn internet.ConnHandler
 	params
 
-	handled       map[string]time.Time
+	handled       map[string]*acceptedSession
 	announcements map[string]seenAnnouncement
 	nextPrune     time.Time
 	cleaning      sync.Mutex // One announcement list can be draining at a time.
@@ -163,7 +163,11 @@ type Listener struct {
 
 type seenAnnouncement struct {
 	first, last time.Time
-	warned      bool
+}
+
+type acceptedSession struct {
+	last     time.Time
+	learning *rawStream // Cleared as soon as both initial windows have IDs.
 }
 
 func Serve(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {
@@ -184,7 +188,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 		storage:       storage,
 		addConn:       addConn,
 		params:        paramsFromConfig(config),
-		handled:       make(map[string]time.Time),
+		handled:       make(map[string]*acceptedSession),
 		announcements: make(map[string]seenAnnouncement),
 	}
 
@@ -195,16 +199,20 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 }
 
 func (l *Listener) acceptLoop(logCtx context.Context) {
-	if drive, ok := l.storage.backend.(*driveStorage); ok {
-		l.acceptBanks(logCtx, drive)
-		return
+	var ticks <-chan time.Time
+	if _, drive := l.storage.backend.(*driveStorage); drive {
+		ticks = time.Tick(rawTick)
 	}
 	delay := l.minPollInterval
 	active := time.Now()
-	for {
+	for l.ctx.Err() == nil {
 		accepted, err := l.acceptPending(logCtx)
 		if err != nil && !isAuthError(err) {
 			errors.LogWarningInner(logCtx, err, "failed to list sessions")
+		}
+		if ticks != nil {
+			waitContext(l.ctx, ticks)
+			continue
 		}
 		if accepted {
 			active = time.Now()
@@ -215,13 +223,12 @@ func (l *Listener) acceptLoop(logCtx context.Context) {
 			delay = min(2*delay, l.maxPollInterval)
 		}
 
-		if sleepContext(l.ctx, delay) != nil {
-			return
-		}
+		sleepContext(l.ctx, delay)
 	}
 }
 
 func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
+	start := time.Now()
 	sessions, err := l.storage.List(l.ctx, sessionsDir)
 	if err != nil {
 		return false, err
@@ -230,36 +237,59 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 	accepted := false
 	var discard []string
 	for _, listed := range sessions {
-		name := sessionsDir + "/" + listed.Name
-		id, ok := announceParts(listed.Name)
-		if !ok || !safeSessionID(id) {
-			if !ok && safeSessionID(listed.Name) {
-				discard = append(discard, name)
+		id, created := listed.Name, now
+		if listed.anchor == nil {
+			var ok bool
+			id, ok = announceParts(listed.Name)
+			if !ok || !safeSessionID(id) {
+				if !ok && safeSessionID(listed.Name) {
+					discard = append(discard, sessionsDir+"/"+listed.Name)
+				}
+				continue
 			}
+			created = cmp.Or(l.announcements[listed.Name].first, now)
+			l.announcements[listed.Name] = seenAnnouncement{created, now}
+		} else {
+			created = listed.anchor.created
+		}
+		expires := created.Add(l.sessionTTL)
+		if seen := l.handled[id]; seen != nil {
+			seen.last = now
+			if s := seen.learning; s != nil {
+				ready, err := s.observeSlots(listed.bank, rawWindowReads, time.Time{})
+				s.failOn(err)
+				if ready || err != nil || s.ctx.Err() != nil {
+					seen.learning = nil
+				}
+			}
+		} else if a := listed.anchor; a != nil && (a.Description != "data:0" || a.Size <= 0 || a.Size > rawMinFile) {
 			continue
-		}
-		a := l.announcements[listed.Name]
-		a.first, a.last = cmp.Or(a.first, listed.created, now), now
-		expires := a.first.Add(l.sessionTTL)
-		_, handled := l.handled[id]
-		if !handled && time.Now().Before(expires) {
-			conn, err := l.accept(logCtx, id, expires)
-			if err != nil && !a.warned {
-				errors.LogWarningInner(logCtx, err, "failed to read the announcement of session ", id)
-				a.warned = true
+		} else if time.Now().Before(expires) {
+			storage, release, err := l.storage.session(id, serverLease)
+			if err != nil {
+				continue // A concurrent cleanup owns it; retry next poll.
 			}
-			l.announcements[listed.Name] = a
-			if conn == nil {
-				continue // Retry this announcement on the next successful poll.
+			if l.ctx.Err() != nil || !time.Now().Before(expires) {
+				release()
+				continue
 			}
-			accepted, handled = true, true
-			l.addConn(conn)
+			l.idle.Delete(id)
+			seen := &acceptedSession{last: now}
+			l.handled[id], accepted = seen, true
+			errors.LogInfo(logCtx, "accepted session ", id)
+			if drive, ok := storage.(*driveStorage); ok {
+				anchor := listed.anchor
+				driveEvent(logCtx, anchor.Name, anchor.Description, "discovered", " bytes=", anchor.Size, " list_elapsed=", now.Sub(start))
+				s := newRawStream(l.ctx, drive, l.sessionTTL, id, listed.bank, release)
+				seen.learning = s
+				l.addConn(s.Conn)
+			} else {
+				l.addConn(newConn(l.ctx, storage.(Storage), downlinkPrefix(id), uplinkPrefix(id), l.params, true, release))
+			}
 		}
-		l.announcements[listed.Name] = a
-		if handled {
-			l.handled[id] = now
+		if listed.bank == nil {
+			discard = append(discard, sessionsDir+"/"+listed.Name)
 		}
-		discard = append(discard, name)
 	}
 	l.drop(logCtx, discard)
 	if !now.Before(l.nextPrune) {
@@ -267,63 +297,12 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 		cutoff := now.Add(-2 * l.sessionTTL)
 		maps.DeleteFunc(l.announcements, func(_ string, a seenAnnouncement) bool { return a.last.Before(cutoff) })
 		sharedMu.Lock()
-		maps.DeleteFunc(l.handled, func(id string, last time.Time) bool {
-			return last.Before(cutoff) && l.storage.sessions[id] == 0
+		maps.DeleteFunc(l.handled, func(id string, seen *acceptedSession) bool {
+			return seen.last.Before(cutoff) && l.storage.sessions[id] == 0
 		})
 		sharedMu.Unlock()
 	}
 	return accepted, nil
-}
-
-func (l *Listener) accept(logCtx context.Context, id string, expires time.Time) (*Conn, error) {
-	storage, release, err := l.storage.session(id)
-	if err != nil {
-		return nil, nil // Another listener owns the cleanup lease.
-	}
-	l.idle.Delete(id)
-	admit, cancel := context.WithDeadline(l.ctx, expires)
-	defer cancel()
-	if admit.Err() == nil && time.Now().Before(expires) {
-		errors.LogInfo(logCtx, "accepted session ", id)
-		return newConn(l.ctx, storage.(Storage), downlinkPrefix(id), uplinkPrefix(id), l.params, true, release), nil
-	}
-	release()
-	return nil, err
-}
-
-func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
-	tick := time.NewTicker(rawTick)
-	defer tick.Stop()
-	for l.ctx.Err() == nil {
-		start := time.Now()
-		entries, err := drive.lookup(l.ctx, sessionsDir, false, false) // Includes the visible slots in both initial windows.
-		if err != nil && !isAuthError(err) {
-			errors.LogWarningInner(logCtx, err, "failed to discover Drive sessions")
-		}
-		now := time.Now()
-		for _, entry := range entries {
-			id, f := entry.Name, entry.file
-			if f.Name != flatten(rawName(id, true, 0)) || f.Description != "data:0" || f.Size <= 0 || f.Size > rawMinFile || !now.Before(entry.created.Add(l.sessionTTL)) {
-				continue
-			}
-			if _, seen := l.handled[id]; seen {
-				l.handled[id] = now
-				continue
-			}
-			storage, release, err := l.storage.session(id)
-			if err == nil {
-				l.idle.Delete(id)
-				l.handled[id] = now
-				driveEvent(logCtx, f.Name, f.Description, "discovered", " bytes=", f.Size, " list_elapsed=", now.Sub(start))
-				errors.LogInfo(logCtx, "accepted session ", id)
-				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, entries, release))
-			}
-		}
-		maps.DeleteFunc(l.handled, func(_ string, last time.Time) bool { return now.Sub(last) > 2*l.sessionTTL })
-		if waitContext(l.ctx, tick.C) != nil {
-			return
-		}
-	}
 }
 
 func (l *Listener) drop(logCtx context.Context, names []string) {
@@ -362,7 +341,7 @@ func (l *Listener) collectLoop(logCtx context.Context) {
 			if !safeSessionID(id) {
 				continue
 			}
-			if !l.storage.hold(id, -1) {
+			if !l.storage.hold(id, cleanupLease) {
 				l.idle.Delete(id)
 				continue
 			}
@@ -375,7 +354,7 @@ func (l *Listener) collectLoop(logCtx context.Context) {
 					l.idle.Delete(id)
 				}
 			}
-			l.storage.release(id)
+			l.storage.release(id, cleanupLease)
 			if expired && sleepContext(l.ctx, cleanupSessionPause) != nil {
 				return
 			}
@@ -397,7 +376,7 @@ func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		l.cancel()
 		l.loopWG.Wait()
-		l.closeErr = l.storage.release("")
+		l.closeErr = l.storage.release("", 0)
 	})
 	return l.closeErr
 }
