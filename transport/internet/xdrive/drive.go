@@ -501,7 +501,10 @@ func (s *driveStorage) commitFile(ctx context.Context, id string, f driveFile, p
 	if f.Name != "" {
 		method, path = http.MethodPost, ""
 		f.ID, f.Name = id, flatten(f.Name)
-		f.MimeType, f.Parents = "application/octet-stream", []string{s.folder}
+		f.Parents = []string{s.folder}
+	}
+	if payload != nil {
+		f.MimeType = rawMediaType(f.Description, int64(len(payload)))
 	}
 	md, _ := json.Marshal(f)
 	path += "?fields=id&supportsAllDrives=true"
@@ -511,7 +514,7 @@ func (s *driveStorage) commitFile(ctx context.Context, id string, f driveFile, p
 		if !strings.HasPrefix(f.Description, "read:") {
 			lane = mediaLane
 		} // Receipts and initial padding do not queue behind bulk uploads.
-		md, typ = multipartBody(md, payload, cmp.Or(f.MimeType, "application/octet-stream"))
+		md, typ = multipartBody(md, payload, f.MimeType)
 	}
 	data, err := s.request(ctx, lane, method, target, typ, md, 4096, nil)
 	var reply driveFile
