@@ -12,8 +12,9 @@ other 99 start with random padding and a `read:` description for the preceding
 lap. The client watches for the reverse bank as soon as its first write arrives.
 The server discovers sessions by listing the tagged uplink slot zero every
 100 ms; there is no separate announcement. Each receiver allows 200 ms after
-discovering the peer's bank before reading it. Each direction can start before
-all 100 files are visible.
+discovering the peer's bank before reading it. The server can read the exact
+slot-zero revision from the discovery result while the session listing is in
+flight. Each direction can start before all 100 files are visible.
 
 Drive uses a fixed 100 ms flush and poll clock. `concurrency`, `flushIntervalMs`,
 `pollIntervalMs`, `maxPollIntervalMs`, and `segmentBytes` do not override this
@@ -34,15 +35,20 @@ ID, size, and revision. The reader retries a missing sequence even when later
 uploads are visible. It streams media directly from the listed revision and
 resumes an interrupted read at the first undelivered byte of that revision.
 After ordered consumption, one multipart update writes the receipt and replaces
-the media. Slot reuse requires both the exact receipt and completed upload.
+the media. Receipt writes run independently of the four read-ahead slots, so
+slow acknowledgements do not block ordered delivery. Reusing a file still
+requires its exact receipt and a completed upload.
 
 Both data and heartbeat receipts feed the sender's clock. The segment limit
 starts at 512 KiB, grows in 128 KiB steps up to 2 MiB for receipts within one
-second, and halves (down to 512 KiB) for receipts over two seconds. If the
-oldest outstanding publication reaches four seconds, new uploads pause until
-the peer catches up. When a later upload or receipt overtakes an earlier one,
-the sender holds for 300 ms after the last observed gap. Missed ticks are not
-replayed as a burst.
+second, and halves (down to 512 KiB) for receipts over two seconds. If a
+publication has been outstanding for four seconds with no receipt for it or
+any later sequence, new uploads pause. A later receipt proves the peer has
+read through that sequence in order; it does not free earlier files for reuse.
+Debug logs identify when this pause starts and ends. A newly confirmed upload
+that overtakes an unconfirmed predecessor holds the sender for 300 ms. Repeated
+listings of the same gap and late receipt writes do not extend the hold. Missed
+ticks are not replayed as a burst.
 
 On close, each peer drains application data, waits for receipts and bank setup,
 then sets its own close property on uplink slot zero. There is no media FIN.
@@ -62,7 +68,7 @@ and traffic from other programs also affect the account.
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The current count is **2,071** after repository formatting. The inventory counts
+The current count is **2,097** after repository formatting. The inventory counts
 the three implementation files in full plus their integration code. Ranges are
 inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 
@@ -77,5 +83,5 @@ inclusive and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 58 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 597 |
-| **Total** | | **2071** |
+| `raw.go` | whole file | 623 |
+| **Total** | | **2097** |

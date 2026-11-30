@@ -87,12 +87,15 @@ type rawStream struct {
 	view                          atomic.Pointer[rawView] // One folder-scoped snapshot covers both directions.
 }
 
-func newRawConn(ctx context.Context, store *driveStorage, ttl time.Duration, session, clientSlot string, release func()) *Conn {
+func newRawConn(ctx context.Context, store *driveStorage, ttl time.Duration, session string, first *driveFile, release func()) *Conn {
 	c := baseConn(ctx, release)
 	s := &rawStream{
-		Conn: c, store: store, sessionTTL: ttl, session: session, clientSlot: clientSlot, server: clientSlot != "",
+		Conn: c, store: store, sessionTTL: ttl, session: session, server: first != nil,
 		started: make(chan struct{}), inputStop: make(chan struct{}), lock: make(chan struct{}, 1),
 		input: make(chan []byte), output: make(chan []byte, 2), writeDone: make(chan struct{}), readDone: make(chan struct{}), pollDone: make(chan struct{}),
+	}
+	if first != nil {
+		s.clientSlot = first.ID
 	}
 	s.view.Store(&rawView{changed: make(chan struct{})})
 	c.reader, c.writer = s, s
@@ -108,7 +111,7 @@ func newRawConn(ctx context.Context, store *driveStorage, ttl time.Duration, ses
 		}
 		s.failOn(err)
 	}()
-	go s.read()
+	go s.read(first)
 	return c
 }
 
@@ -138,11 +141,7 @@ func (s *rawStream) remaining(t time.Time) time.Duration {
 
 func (s *rawStream) poll() {
 	defer close(s.pollDone)
-	if s.server {
-		if sleepContext(s.ctx, 2*rawTick) != nil {
-			return
-		}
-	} else if waitContext(s.ctx, s.started) != nil {
+	if !s.server && waitContext(s.ctx, s.started) != nil {
 		return
 	}
 	tick := time.NewTicker(rawTick)
@@ -232,19 +231,22 @@ type outstanding struct {
 	id, name, label, ack string
 	sent, acknowledged   time.Time
 	done                 chan struct{}
+	published            bool // Latched on the first proof from the upload or the listing.
 }
 
 type rawWindow struct {
-	pending []*outstanding // In sequence order, including heartbeats.
-	limit   int
-	resume  time.Time
+	pending      []*outstanding // In sequence order, including heartbeats.
+	limit        int
+	resume       time.Time
+	oldestUnread *outstanding
+	receiptPause time.Time
 }
 
 func (w *rawWindow) observe(v *rawView, now time.Time) (int, error) {
-	var missingWrite, missingListing, missingReceipt bool
-	count := 0
-	var latency time.Duration
-	for _, p := range w.pending {
+	var laterRead, newUpload bool
+	w.oldestUnread = nil
+	for i := len(w.pending) - 1; i >= 0; i-- {
+		p := w.pending[i]
 		f := v.at(p.name)
 		if f.ID != "" && f.ID != p.id {
 			return 0, errDriveScope
@@ -252,19 +254,28 @@ func (w *rawWindow) observe(v *rawView, now time.Time) (int, error) {
 		if p.acknowledged.IsZero() && f.Description == p.ack {
 			p.acknowledged = now
 		}
-		ack := !p.acknowledged.IsZero()
-		done := isClosedChan(p.done)
-		visible := ack || f.Description == p.label
-		if missingWrite && done || missingListing && visible || missingReceipt && ack {
-			w.resume = now.Add(3 * rawTick) // A later TCP upload or receipt overtook the head.
+		// A later read proves ordered consumption, even if earlier PATCH replies are late.
+		laterRead = laterRead || !p.acknowledged.IsZero()
+		if !laterRead {
+			w.oldestUnread = p
 		}
-		missingWrite = missingWrite || !done
-		missingListing = missingListing || !visible
-		missingReceipt = missingReceipt || !ack
-		if !missingReceipt && !missingWrite {
-			count++
-			latency = max(latency, p.acknowledged.Sub(p.sent))
+		switch {
+		case p.published || laterRead:
+			p.published = true
+		case isClosedChan(p.done) || f.Description == p.label:
+			p.published, newUpload = true, true
+		case newUpload:
+			w.resume = now.Add(3 * rawTick)
 		}
+	}
+	count := 0
+	var latency time.Duration
+	for _, p := range w.pending {
+		if p.acknowledged.IsZero() || !isClosedChan(p.done) {
+			break
+		}
+		count++
+		latency = max(latency, p.acknowledged.Sub(p.sent))
 	}
 	w.pending = w.pending[count:]
 	switch {
@@ -276,8 +287,17 @@ func (w *rawWindow) observe(v *rawView, now time.Time) (int, error) {
 	return count, nil
 }
 
-func (w *rawWindow) paused(now time.Time) bool {
-	return now.Before(w.resume) || len(w.pending) >= rawSlots || len(w.pending) > 0 && now.Sub(w.pending[0].sent) >= 4*time.Second
+func (w *rawWindow) paused(ctx context.Context, now time.Time) bool {
+	p := w.oldestUnread
+	late := p != nil && now.Sub(p.sent) >= 4*time.Second
+	if late && w.receiptPause.IsZero() {
+		w.receiptPause = now
+		errors.LogDebug(ctx, "xdrive upload pause: no receipt through ", p.label, " on ", p.name, " for ", now.Sub(p.sent))
+	} else if !late && !w.receiptPause.IsZero() {
+		errors.LogDebug(ctx, "xdrive receipt pause ended after ", now.Sub(w.receiptPause))
+		w.receiptPause = time.Time{}
+	}
+	return late || now.Before(w.resume) || len(w.pending) >= rawSlots
 }
 
 func (s *rawStream) write() (err error) {
@@ -336,7 +356,7 @@ func (s *rawStream) write() (err error) {
 		if s.remaining(last) <= 0 {
 			return errors.New("timed out waiting for Drive slot or receipt")
 		}
-		if stop == nil && buf.Len() == 0 || w.paused(now) || s.store.cooling() {
+		if stop == nil && buf.Len() == 0 || w.paused(ctx, now) || s.store.cooling() {
 			continue
 		}
 		i := int(seq % rawSlots)
@@ -406,22 +426,25 @@ type rawRead struct {
 	err  error
 }
 
-func (s *rawStream) read() {
+func (s *rawStream) read(first *driveFile) {
 	defer close(s.readDone)
 	defer close(s.output)
 	ctx, cancel := context.WithCancel(s.ctx)
 	var reads sync.WaitGroup
 	defer reads.Wait()
 	var clears errgroup.Group
-	clears.SetLimit(rawReadAhead)
+	clears.SetLimit(rawSlots) // A slow receipt must not occupy an ordered read-ahead slot.
 	defer clears.Wait()
 	defer cancel()
 	jobs := make(chan *rawRead, rawReadAhead-1)
 	reads.Go(func() {
 		defer close(jobs)
 		var known [rawSlots]string
-		if s.server {
-			known[0] = s.clientSlot
+		if first != nil {
+			known[0] = first.ID
+			if sleepContext(ctx, 2*rawTick) != nil {
+				return
+			}
 		}
 		for n := int64(0); ctx.Err() == nil; n++ {
 			i := int(n % rawSlots)
@@ -437,6 +460,9 @@ func (s *rawStream) read() {
 				if f.ID != "" && known[i] != "" && f.ID != known[i] {
 					s.fail(errDriveScope)
 					return
+				}
+				if n == 0 && first != nil && first.Revision != "" {
+					f = *first // Discovery already identified this immutable revision.
 				}
 				heartbeat := f.Description == "heartbeat:"+label
 				if f.Revision != "" && (heartbeat || f.Description == "data:"+label) {

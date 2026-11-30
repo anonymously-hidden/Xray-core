@@ -132,7 +132,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	}
 	p := paramsFromConfig(config)
 	if drive, ok := storage.(*driveStorage); ok {
-		return newRawConn(context.Background(), drive, p.sessionTTL, session, "", release), nil
+		return newRawConn(context.Background(), drive, p.sessionTTL, session, nil, release), nil
 	}
 
 	wal := storage.(Storage)
@@ -314,7 +314,7 @@ func (l *Listener) acceptBanks(logCtx context.Context, drive *driveStorage) {
 				l.idle.Delete(id)
 				l.handled[id] = now
 				errors.LogInfo(logCtx, "accepted session ", id)
-				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, f.ID, release))
+				l.addConn(newRawConn(l.ctx, storage.(*driveStorage), l.sessionTTL, id, f, release))
 			}
 		}
 		maps.DeleteFunc(l.handled, func(_ string, last time.Time) bool { return now.Sub(last) > 2*l.sessionTTL })
