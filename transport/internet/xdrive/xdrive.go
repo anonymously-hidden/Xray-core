@@ -132,7 +132,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	}
 	p := paramsFromConfig(config)
 	if drive, ok := storage.(*driveStorage); ok {
-		return newRawStream(context.Background(), drive, p.sessionTTL, session, nil, release).Conn, nil
+		return newRawStream(context.Background(), drive, p.sessionTTL, session, nil, millis(config.EagerWindowMs, 0), release).Conn, nil
 	}
 
 	wal := storage.(Storage)
@@ -150,6 +150,7 @@ type Listener struct {
 	storage *storageOwner
 	addConn internet.ConnHandler
 	params
+	readOffset time.Duration
 
 	handled       map[string]*acceptedSession
 	announcements map[string]seenAnnouncement
@@ -167,7 +168,7 @@ type seenAnnouncement struct {
 
 type acceptedSession struct {
 	last     time.Time
-	learning *rawStream // Cleared as soon as both initial windows have IDs.
+	learning *rawStream // Cleared as soon as the initial slots in both directions have IDs.
 }
 
 func Serve(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {
@@ -188,6 +189,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 		storage:       storage,
 		addConn:       addConn,
 		params:        paramsFromConfig(config),
+		readOffset:    millis(config.EagerWindowMs, 0),
 		handled:       make(map[string]*acceptedSession),
 		announcements: make(map[string]seenAnnouncement),
 	}
@@ -201,7 +203,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 func (l *Listener) acceptLoop(logCtx context.Context) {
 	var ticks <-chan time.Time
 	if _, drive := l.storage.backend.(*driveStorage); drive {
-		ticks = time.Tick(rawListInterval)
+		ticks = time.Tick(rawTick)
 	}
 	delay := l.minPollInterval
 	active := time.Now()
@@ -256,13 +258,13 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 		if seen := l.handled[id]; seen != nil {
 			seen.last = now
 			if s := seen.learning; s != nil {
-				ready, err := s.observeSlots(listed.bank, rawWindowReads, time.Time{})
+				ready, err := s.observeSlots(listed.bank, rawInitialSlots, time.Time{})
 				s.failOn(err)
 				if ready || err != nil || s.ctx.Err() != nil {
 					seen.learning = nil
 				}
 			}
-		} else if a := listed.anchor; a != nil && (a.Description != "data:0" || a.Size <= 0 || a.Size > rawMinFile) {
+		} else if a := listed.anchor; a != nil && (a.Description != "data:0" || a.Size > rawMinFile || !a.validMedia()) {
 			continue
 		} else if time.Now().Before(expires) {
 			storage, release, err := l.storage.session(id, serverLease)
@@ -280,7 +282,7 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 			if drive, ok := storage.(*driveStorage); ok {
 				anchor := listed.anchor
 				driveEvent(logCtx, anchor.Name, anchor.Description, "discovered", " bytes=", anchor.Size, " list_elapsed=", now.Sub(start))
-				s := newRawStream(l.ctx, drive, l.sessionTTL, id, listed.bank, release)
+				s := newRawStream(l.ctx, drive, l.sessionTTL, id, listed.bank, cmp.Or(l.readOffset, now.Sub(start)), release)
 				seen.learning = s
 				l.addConn(s.Conn)
 			} else {

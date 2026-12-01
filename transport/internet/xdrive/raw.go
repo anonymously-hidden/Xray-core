@@ -24,17 +24,15 @@ import (
 )
 
 const (
-	rawProtocol      = "XDRVRAW3W"
+	rawProtocol      = "XDRVRAW4"
 	rawSetupDone     = "xdriveSetupDone"
 	rawTick          = 100 * time.Millisecond
 	rawListInterval  = 500 * time.Millisecond
 	rawSlots         = 100
 	rawPublishWindow = 32
-	rawWindowReads   = 10
-	rawReadStagger   = 150 * time.Millisecond
+	rawInitialSlots  = 10
 	rawMinFile       = 512 << 10
 	rawMaxFile       = 2 << 20
-	rawReserve       = 4
 	rawMIME          = "application/x-xdrive-"
 	rawStallTimeout  = time.Minute
 	rawIdleTTL       = time.Minute
@@ -86,6 +84,7 @@ type rawSlot struct {
 // A slot becomes reusable only when the upload returned and LIST saw its exact receipt.
 type publication struct {
 	seq       int64
+	label     string
 	at        time.Time
 	ack, done chan struct{}
 }
@@ -153,30 +152,32 @@ type rawStream struct {
 	sessionTTL                    time.Duration
 	session                       string
 	local                         bankSide
+	initialReads                  int
 	learnMu                       sync.Mutex // Discovery and the session LIST can supply the same server ID.
 	lock                          chan struct{}
 	inputStop                     *done.Instance
 	input, output                 chan []byte
 	writeDone, readDone, pollDone chan struct{}
 	view                          atomic.Pointer[rawView] // One folder-scoped snapshot covers both directions.
-	through                       atomic.Int64            // Highest observed ordered receipt.
+	inbound                       atomic.Int64            // Highest inbound publication seen in LIST.
 	limit, pending                atomic.Int32
 }
 
-func newRawStream(ctx context.Context, store *driveStorage, ttl time.Duration, session string, discovery driveFiles, release func()) *rawStream {
+func newRawStream(ctx context.Context, store *driveStorage, ttl time.Duration, session string, discovery driveFiles, readOffset time.Duration, release func()) *rawStream {
 	c := baseConn(ctx, release)
 	s := &rawStream{
 		Conn: c, rawBank: newRawBank(session), store: store, sessionTTL: ttl, session: session, local: clientBank,
 		inputStop: done.New(), lock: make(chan struct{}, 1),
 		input: make(chan []byte), output: make(chan []byte, 2), writeDone: make(chan struct{}), readDone: make(chan struct{}), pollDone: make(chan struct{}),
+		initialReads: max(1, min(rawInitialSlots, int(readOffset/rawTick))),
 	}
+	s.inbound.Store(-1)
 	if discovery != nil {
 		s.local = serverBank
-		_, err := s.observeSlots(discovery, rawWindowReads, time.Time{})
+		_, err := s.observeSlots(discovery, rawInitialSlots, time.Time{})
 		s.failOn(err)
 	}
 	s.view.Store(new(rawView))
-	s.through.Store(-1)
 	s.limit.Store(rawMinFile)
 	c.reader, c.writer = s, s
 	go s.run()
@@ -202,7 +203,7 @@ func (s *rawStream) run() {
 	tick := time.Tick(rawTick)
 	readCtx, endReads := context.WithCancel(s.ctx)
 	go s.poll(endReads)
-	go s.readWindow(readCtx)
+	go s.readPublications(readCtx)
 	err := s.write(first, tick)
 	if id := s.anchor(); err == nil && id != "" {
 		err = s.store.setFlag(s.ctx, id, closedFlag[s.local], s.gone)
@@ -299,7 +300,7 @@ func (b *rawBank) ids(files driveFiles, folder string, minAge time.Duration) map
 		}
 		if f == nil || f.modifiedAge < minAge || ids[f.ID] || f.Name != slot.key || f.Trashed || !driveIDPattern.MatchString(f.ID) ||
 			len(f.Parents) != 1 || f.Parents[0] != folder ||
-			f.Size <= 0 || f.Size > rawMaxFile || f.MimeType != rawMediaType(f.Description, f.Size) {
+			!f.validMedia() {
 			return nil
 		}
 		seq, ok := f.generation()
@@ -323,6 +324,7 @@ func rawName(session string, side bankSide, i int) string {
 }
 func receipt(n int64) string { return "read:" + strconv.FormatInt(n, 10) }
 func dataTag(n int64) string { return "data:" + strconv.FormatInt(n, 10) }
+func padTag(n int64) string  { return "pad:" + strconv.FormatInt(n, 10) }
 
 func (s *rawStream) writeUntil(p []byte, deadline, _ <-chan struct{}) (int, error) {
 	stop := s.inputStop.Wait()
@@ -346,14 +348,15 @@ func padding() []byte {
 	return b
 }
 
-// All media changes use the same multipart mutation. A negative receipt creates
-// padding; the only other create is the client's first data publication.
 func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string, data []byte, reservedID string) error {
 	label := dataTag(seq)
 	f := driveFile{Description: label}
 	var gone func() bool
 	if op != "upload" {
 		f.Description, data = receipt(seq), padding()
+	} else if len(data) == 0 {
+		label = padTag(seq)
+		f.Description, data = label, padding()
 	}
 	switch op {
 	case "setup":
@@ -364,7 +367,7 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 	}
 	if op == "setup" || op == "upload" && seq == 0 && s.local == clientBank {
 		f.Name = slot.key
-		if seq == 0 || seq+rawSlots < rawWindowReads {
+		if seq == 0 || seq+rawSlots < rawInitialSlots {
 			f.Properties = map[string]string{"xdriveBank": rawProtocol}
 		}
 	}
@@ -446,14 +449,18 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 			return false, err
 		}
 		p := slot.publication.Load()
-		if !start.IsZero() && f.Revision != "" && bankSide(n%2) != s.local && strings.HasPrefix(f.Description, "data:") && f.Revision != s.view.Load().files.at(slot.key).Revision {
-			driveEvent(s.ctx, slot.key, f.Description, "listed", " bytes=", f.Size, " list_elapsed=", listed.Sub(start))
+		if bankSide(n%2) != s.local && !strings.HasPrefix(f.Description, "read:") {
+			if seq, ok := f.generation(); ok && seq > s.inbound.Load() && seq%rawSlots == int64(n/2) {
+				s.inbound.Store(seq)
+			}
+			if !start.IsZero() && f.Revision != "" && f.Revision != s.view.Load().files.at(slot.key).Revision {
+				driveEvent(s.ctx, slot.key, f.Description, "listed", " bytes=", f.Size, " list_elapsed=", listed.Sub(start))
+			}
 		}
 		if !start.IsZero() && p != nil && !isClosedChan(p.ack) && f.Description == receipt(p.seq) {
 			delay := listed.Sub(p.at)
 			lag = max(lag, delay)
-			s.through.Store(max(s.through.Load(), p.seq))
-			driveEvent(s.ctx, slot.key, dataTag(p.seq), "receipt_seen", " since_schedule=", delay, " snapshot_age=", time.Since(listed))
+			driveEvent(s.ctx, slot.key, p.label, "receipt_seen", " since_schedule=", delay, " snapshot_age=", time.Since(listed))
 			close(p.ack)
 		}
 	}
@@ -461,7 +468,7 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 	case lag > 6*time.Second:
 		s.limit.Store(max(rawMinFile, s.limit.Load()/2))
 	case lag > 0 && lag <= 3*time.Second:
-		s.limit.Store(min(rawMaxFile, s.limit.Load()+(128<<10)))
+		s.limit.Store(min(rawMaxFile, s.limit.Load()+(256<<10)))
 	}
 	return complete, nil
 }
@@ -484,26 +491,29 @@ func (s *rawStream) await(ctx context.Context, ch <-chan struct{}, since time.Ti
 	return ctx.Err()
 }
 
-func (s *rawStream) awaitPublishFrontier(ctx context.Context, seq int64, ready time.Time) error {
+func (s *rawStream) awaitPublishFrontier(ctx context.Context, seq int64, ready time.Time, idle bool) (bool, error) {
 	if seq < rawPublishWindow {
-		return nil
+		return true, nil
 	}
 	// The single writer has not reused this slot: the frontier is inside the ring.
 	// done requires this exact upload to return and its own receipt to be seen.
 	priorSeq := seq - rawPublishWindow
 	prior := s.slot(s.local, priorSeq).publication.Load()
 	if prior == nil || prior.seq != priorSeq {
-		return errors.New("Drive publication frontier lost sequence ", priorSeq)
+		return false, errors.New("Drive publication frontier lost sequence ", priorSeq)
 	}
 	if isClosedChan(prior.done) {
-		return nil
+		return true, nil
+	}
+	if idle {
+		return false, nil
 	}
 	key, label := s.slot(s.local, seq).key, dataTag(seq)
 	started := time.Now()
 	driveEvent(ctx, key, label, "frontier_wait", " prior_seq=", priorSeq, " ready_wait=", started.Sub(ready))
 	err := s.await(ctx, prior.done, ready)
 	driveEvent(ctx, key, label, "frontier_wait_done", " prior_seq=", priorSeq, " elapsed=", time.Since(started), " ok=", err == nil)
-	return err
+	return err == nil, err
 }
 
 func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
@@ -542,32 +552,34 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		if s.view.Load().gone {
 			return io.ErrClosedPipe
 		}
-		if len(buf) == 0 {
-			continue
+		slot := s.slot(s.local, seq)
+		idle := len(buf) == 0
+		if idle {
+			// Padding does not wait for setup, credit, or a closing writer.
+			if stop == nil || isClosedChan(stop) || slot.known() == "" {
+				continue
+			}
+			ready = time.Now()
 		}
-		if err := s.awaitPublishFrontier(ctx, seq, ready); err != nil {
+		available, err := s.awaitPublishFrontier(ctx, seq, ready, idle)
+		if err != nil {
 			return err
 		}
-		slot := s.slot(s.local, seq)
-		prior := slot.publication.Load()
-		if prior != nil && !isClosedChan(prior.done) {
-			driveEvent(ctx, slot.key, dataTag(seq), "send_wait", " ring_full=true ready_wait=", time.Since(ready))
-			if err := s.await(ctx, prior.done, ready); err != nil {
-				return err
-			}
+		if !available {
+			continue
 		}
-		unread := seq - s.through.Load() - 1
+		// The frontier already retired any previous lap of this slot.
 		limit := int(s.limit.Load())
-		if unread >= rawReserve {
-			limit = rawMinFile
-		}
 		n := min(len(buf), limit)
 		data := buf[:n:n] // Future appends start after this immutable publication.
 		buf = buf[n:]
-		p := &publication{seq: seq, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
-		slot.publication.Store(p)
 		label := dataTag(seq)
-		driveEvent(ctx, slot.key, label, "scheduled", " bytes=", len(data), " ready_wait=", p.at.Sub(ready), " backlog_bytes=", len(buf), " pending=", s.pending.Add(1)-1, " unread=", unread, " segment_limit=", limit)
+		if idle {
+			label = padTag(seq)
+		}
+		p := &publication{seq: seq, label: label, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
+		slot.publication.Store(p)
+		driveEvent(ctx, slot.key, label, "scheduled", " bytes=", len(data), " ready_wait=", p.at.Sub(ready), " backlog_bytes=", len(buf), " pending=", s.pending.Add(1)-1, " segment_limit=", limit)
 		g.Go(func() error {
 			defer s.pending.Add(-1)
 			if p.seq != 0 || s.local == serverBank {
@@ -618,21 +630,26 @@ func rawMediaType(description string, size int64) string {
 	return rawMIME + strings.Replace(description, ":", "-", 1) + "-" + strconv.FormatInt(size, 10)
 }
 
+func (f *driveFile) validMedia() bool {
+	return f.Size > 0 && f.Size <= rawMaxFile && f.MimeType == rawMediaType(f.Description, f.Size)
+}
+
 func (f *driveFile) generation() (int64, bool) {
 	kind, number, _ := strings.Cut(f.Description, ":")
 	seq, err := strconv.ParseInt(number, 10, 64)
-	return seq, (kind == "data" || kind == "read") && err == nil && number == strconv.FormatInt(seq, 10)
+	return seq, (kind == "data" || kind == "pad" || kind == "read") && err == nil && number == strconv.FormatInt(seq, 10)
 }
 
 type rawWindowJob struct {
 	*rawSlot
 	*receiveWindow
-	seq           int64
-	head, started chan struct{}
-	body          []byte // Only the GET worker writes, and never rewrites a published prefix.
-	prefix        []byte
-	done          bool
-	err           error
+	seq    int64
+	head   chan struct{}
+	body   []byte // Only the GET worker writes, and never rewrites a published prefix.
+	pad    bool
+	prefix []byte
+	done   bool
+	err    error
 }
 
 // One wakeup is enough: the ordered reader takes a fresh snapshot on promotion
@@ -640,7 +657,8 @@ type rawWindowJob struct {
 type receiveWindow struct {
 	sync.Mutex
 	*signal.Notifier
-	through int64 // Highest fully verified sequence; never releases an earlier slot.
+	through int64         // Highest fully verified sequence; never releases an earlier slot.
+	paused  chan struct{} // Closed on resume; nil while lookahead is enabled.
 }
 
 func (j *rawWindowJob) publish(n int) {
@@ -652,45 +670,21 @@ func (j *rawWindowJob) publish(n int) {
 	}
 }
 
-// The ordered reader owns the receive window and the transition to ACK. A
-// look-ahead worker stops reading as soon as its own generation is complete.
-func (s *rawStream) readWindow(ctx context.Context) {
+func (s *rawStream) readPublications(ctx context.Context) {
 	defer close(s.readDone)
 	defer close(s.output)
 	ctx, cancel := context.WithCancel(ctx)
-	var reads sync.WaitGroup
+	var scheduler sync.WaitGroup
 	var receipts errgroup.Group
 	receipts.SetLimit(rawSlots)
 	defer receipts.Wait()
-	defer reads.Wait()
+	defer scheduler.Wait()
 	defer cancel()
 
 	w := &receiveWindow{Notifier: signal.NewNotifier(), through: -1}
-	var jobs [rawWindowReads]*rawWindowJob
-	var last *rawWindowJob
-	start := func(seq int64) *rawWindowJob {
-		slot := s.slot(s.local.peer(), seq)
-		j := &rawWindowJob{seq: seq, rawSlot: slot, receiveWindow: w, head: make(chan struct{}), started: make(chan struct{})}
-		previous := last
-		last = j
-		reads.Go(func() {
-			err := s.readWindowSlot(ctx, j, previous)
-			w.Lock()
-			j.done, j.err = true, err
-			if err == nil {
-				w.through = max(w.through, seq)
-			}
-			w.Unlock()
-			w.Signal()
-		})
-		return j
-	}
-	for i := range jobs {
-		jobs[i] = start(int64(i))
-	}
-	for seq := int64(0); ctx.Err() == nil; seq++ {
-		i := seq % rawWindowReads
-		job := jobs[i]
+	jobs := make(chan *rawWindowJob, rawPublishWindow-1)
+	scheduler.Go(func() { s.scheduleReads(ctx, w, jobs) })
+	for job := range jobs {
 		close(job.head)
 		if err := s.deliverHead(ctx, job); err != nil {
 			if ctx.Err() == nil && err != errBankClosed {
@@ -699,16 +693,84 @@ func (s *rawStream) readWindow(ctx context.Context) {
 			return
 		}
 		s.markProgress()
-		jobs[i] = start(seq + rawWindowReads)
 		receipts.Go(func() error {
-			label := dataTag(seq)
+			label := dataTag(job.seq)
+			if job.pad {
+				label = padTag(job.seq)
+			}
 			started := time.Now()
 			driveEvent(s.ctx, job.key, label, "receipt_start")
-			err := s.put(s.ctx, job.rawSlot, seq, "receipt", nil, "")
+			err := s.put(s.ctx, job.rawSlot, job.seq, "receipt", nil, "")
 			driveEvent(s.ctx, job.key, label, "receipt_done", " elapsed=", time.Since(started), " ok=", err == nil)
 			s.failOn(err)
 			return err
 		})
+	}
+}
+
+// Starts are clocked independently of delivery. Only setup and recovery catch
+// up in a batch; a pending GET keeps its own sequence through retries.
+func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs chan<- *rawWindowJob) {
+	var reads sync.WaitGroup
+	defer reads.Wait()
+	defer close(jobs)
+	tick := time.NewTicker(rawTick)
+	defer tick.Stop()
+	initial := max(1, s.initialReads)
+	batch := initial
+	var seq int64
+	var lastView *rawView
+	lastProgress := int64(-1)
+	unchanged := 0
+	const pauseAfterLists = 3
+	for ctx.Err() == nil {
+		view := s.view.Load()
+		w.Lock()
+		progress := max(s.inbound.Load(), w.through)
+		rephased := false
+		if progress > lastProgress {
+			if w.paused != nil {
+				close(w.paused)
+				w.paused = nil
+				batch = int(max(1, min(int64(initial), progress+int64(initial)-seq+1)))
+				tick.Reset(rawTick)
+				rephased = true
+			}
+			lastProgress, unchanged = progress, 0
+		} else if lastView != nil && view != lastView {
+			unchanged++
+			if unchanged == pauseAfterLists {
+				w.paused = make(chan struct{})
+			}
+		}
+		paused := w.paused != nil
+		w.Unlock()
+		if rephased {
+			driveEvent(ctx, s.slot(s.local.peer(), seq).key, "seq:"+strconv.FormatInt(seq, 10), "read_rephase", " visible=", progress, " batch=", batch)
+		}
+		lastView = view
+		// Leave a direct read outstanding while LIST sees no new data.
+		if paused && seq > lastProgress+1 {
+			batch = 0
+		}
+		for i := 0; i < batch && len(jobs) < cap(jobs); i++ {
+			j := &rawWindowJob{seq: seq, rawSlot: s.slot(s.local.peer(), seq), receiveWindow: w, head: make(chan struct{})}
+			jobs <- j // Only this scheduler sends; delivery can only free capacity.
+			burst := batch > 1
+			reads.Go(func() {
+				err := s.readWindowSlot(ctx, j, burst)
+				w.Lock()
+				j.done, j.err = true, err
+				if err == nil {
+					w.through = max(w.through, j.seq)
+				}
+				w.Unlock()
+				w.Signal()
+			})
+			seq++
+		}
+		batch = 1
+		waitContext(ctx, tick.C)
 	}
 }
 
@@ -762,7 +824,7 @@ func (s *rawStream) deliverHead(ctx context.Context, job *rawWindowJob) error {
 	return ctx.Err()
 }
 
-func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindowJob) error {
+func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, burst bool) error {
 	number := strconv.FormatInt(job.seq, 10)
 	label := "seq:" + number
 	ctx = traceDrive(ctx, job.key, label, "window_get")
@@ -772,40 +834,44 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 			return err
 		}
 	}
-	// Phase only the first attempt. A missing predecessor ID cannot hold a
-	// known successor, and promotion ends the wait even after a window slide.
-	if previous != nil && !isClosedChan(job.head) {
-		if previous.known() != "" {
-			if err := waitContext(ctx, previous.started); err != nil {
-				return err
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-job.head:
-		case <-time.After(rawReadStagger):
-		}
-	}
-	close(job.started)
 	var complete, reportedStale bool
 	var failingSince time.Time
 	prefix := rawMIME + "data-" + number + "-"
-	read := &mediaRead{head: job.head, store: s.store}
+	padPrefix := rawMIME + "pad-" + number + "-"
+	read := &mediaRead{head: job.head, store: s.store, burst: burst}
 	read.consume = func(resp *http.Response) (err error) {
-		complete, err = job.receive(resp, prefix)
+		complete, err = job.receive(resp, prefix, padPrefix)
 		return err
 	}
 	ctx = context.WithValue(ctx, mediaReadKey{}, read)
 	target := filesURL + "/" + job.id + "?alt=media&supportsAllDrives=true"
 	for ctx.Err() == nil {
+		if !isClosedChan(job.head) {
+			job.Lock()
+			resume := job.paused
+			job.Unlock()
+			if resume != nil {
+				select {
+				case <-resume:
+				case <-job.head:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				continue
+			}
+		}
+		started := time.Now()
 		before := len(job.prefix)
 		_, err := s.store.request(ctx, mediaLane, http.MethodGet, target, "", nil, 0, nil)
-		if err == errDriveScope || isAuthError(err) {
+		if err == errDriveScope || isAuthError(err) || isPermanentAdapterError(err) {
 			return err
 		}
 		if err == nil && complete {
-			driveEvent(ctx, job.key, "data:"+number, "window_verified", " bytes=", len(job.body))
+			label = dataTag(job.seq)
+			if job.pad {
+				label = padTag(job.seq)
+			}
+			driveEvent(ctx, job.key, label, "window_verified", " bytes=", len(job.body))
 			return nil
 		}
 		switch {
@@ -822,9 +888,14 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 			if len(job.prefix) == before && !(errors.Cause(err) == errStalled && read.stalled != nil) {
 				sleepContext(ctx, driveInitialBackoff)
 			}
-		} else if !reportedStale {
-			driveEvent(ctx, job.key, label, "window_stale")
-			reportedStale = true
+		} else {
+			if !reportedStale {
+				driveEvent(ctx, job.key, label, "window_stale")
+				reportedStale = true
+			}
+			if left := rawTick - time.Since(started); left > 0 {
+				sleepContext(ctx, left)
+			}
 		}
 	}
 	return ctx.Err()
@@ -832,21 +903,27 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job, previous *rawWindow
 
 // A framed prefix can become deliverable on promotion, even while Read is
 // blocked. A retry must reproduce it before publishing a suffix.
-func (job *rawWindowJob) receive(resp *http.Response, prefix string) (bool, error) {
-	length, current := strings.CutPrefix(resp.Header.Get("Content-Type"), prefix)
-	if !current {
-		return false, nil // No need to wait for stale media.
+func (job *rawWindowJob) receive(resp *http.Response, prefix, padPrefix string) (bool, error) {
+	mediaType := resp.Header.Get("Content-Type")
+	length, pad := strings.CutPrefix(mediaType, padPrefix)
+	if !pad {
+		var current bool
+		length, current = strings.CutPrefix(mediaType, prefix)
+		if !current {
+			return false, nil // No need to wait for stale media.
+		}
 	}
 	size, err := strconv.ParseInt(length, 10, 64)
 	encoding := resp.Header.Get("Content-Encoding")
-	if err != nil || size <= 0 || size > rawMaxFile || length != strconv.FormatInt(size, 10) ||
+	if err != nil || size <= 0 || size > rawMaxFile || pad && (size < 100 || size > 1000) || length != strconv.FormatInt(size, 10) ||
 		resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" ||
 		encoding != "" && encoding != "identity" || resp.ContentLength >= 0 && resp.ContentLength != size {
 		return false, errDriveScope
 	}
 	if job.body == nil {
 		job.body = make([]byte, size)
-	} else if int64(len(job.body)) != size {
+		job.pad = pad
+	} else if int64(len(job.body)) != size || job.pad != pad {
 		return false, errDriveScope
 	}
 	offset := len(job.prefix)
@@ -866,7 +943,7 @@ func (job *rawWindowJob) receive(resp *http.Response, prefix string) (bool, erro
 	for offset < len(job.body) {
 		n, err := resp.Body.Read(job.body[offset:min(offset+(32<<10), len(job.body))])
 		offset += n
-		if n > 0 && offset < len(job.body) && resp.ContentLength == size {
+		if !pad && n > 0 && offset < len(job.body) && resp.ContentLength == size {
 			job.publish(offset)
 		}
 		if err != nil && !(err == io.EOF && offset == len(job.body)) {
@@ -877,6 +954,8 @@ func (job *rawWindowJob) receive(resp *http.Response, prefix string) (bool, erro
 	if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
 		return false, cmp.Or[error](err, errDriveScope)
 	}
-	job.publish(int(size))
+	if !pad {
+		job.publish(int(size))
+	}
 	return true, nil
 }

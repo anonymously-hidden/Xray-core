@@ -52,6 +52,7 @@ type mediaRead struct {
 	lane, stalled *connLane // This span's last GET and the lane to skip on its next attempt.
 	head          <-chan struct{}
 	store         *driveStorage
+	burst         bool // The initial GET can use the profile's startup allowance.
 	consume       func(*http.Response) error
 }
 
@@ -118,7 +119,7 @@ func newDriveStorage(settings *internet.MemoryStreamConfig, config *Config) (*dr
 	if s.folder == "appDataFolder" {
 		s.space = s.folder
 	}
-	for i, limit := range [laneCount]int{48, min(driveMaxInflight, max(rawWindowReads, 4*int(mediaConns)))} {
+	for i, limit := range [laneCount]int{48, min(driveMaxInflight, max(rawInitialSlots, 4*int(mediaConns)))} {
 		s.pools[i] = newConnPool(config.Xmux, [laneCount]int32{0, mediaConns}[i], client)
 		s.permits[i] = make(chan struct{}, limit)
 	}
@@ -307,14 +308,21 @@ func (s *driveStorage) lookaheadDelay(stream *mediaRead, now time.Time, dispatch
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if isClosedChan(stream.head) || s.pressure(now) != 0 {
+	if isClosedChan(stream.head) || s.pressure(now)/40 != 0 {
 		return 0 // The ordered head bypasses this budget. Recovery has its own pacing.
 	}
-	if delay := s.nextLookahead.Sub(now); delay > 0 {
+	earliest := s.nextLookahead
+	if stream.burst {
+		earliest = earliest.Add(-(rawInitialSlots - 2) * driveLookaheadGap)
+	}
+	if delay := earliest.Sub(now); delay > 0 {
 		return delay
 	}
 	if dispatch {
-		s.nextLookahead = now.Add(driveLookaheadGap)
+		if s.nextLookahead.Before(now) {
+			s.nextLookahead = now
+		}
+		s.nextLookahead = s.nextLookahead.Add(driveLookaheadGap)
 	}
 	return 0
 }
@@ -464,6 +472,7 @@ func (s *driveStorage) request(ctx context.Context, lane driveLane, method, targ
 func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, method, target, contentType string, body net.Buffers, limit int64, clock *driveClock, upload *driveUploadRequest) (data []byte, err error) {
 	read := method == http.MethodGet
 	stream, _ := ctx.Value(mediaReadKey{}).(*mediaRead)
+	createAttempts, _ := ctx.Value(reservedCreateKey{}).(*int)
 	unauthorized := 0
 	dispatched := false
 	trace, tracing := ctx.Value(driveTraceKey{}).(driveTrace)
@@ -485,7 +494,9 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			return retry, err
 		}
 		requestCtx := ctx
-		if upload != nil && method == http.MethodPut || ctx.Value(reservedCreateKey{}) != nil {
+		// The transport already watches progress on payload PUTs. Only a status
+		// probe or reserved create needs a fixed per-attempt deadline.
+		if upload != nil && method == http.MethodPut && len(body) == 0 || createAttempts != nil {
 			timeout := setupCreateAttemptTimeout
 			if upload != nil {
 				timeout = driveUploadAttemptTimeout
@@ -520,6 +531,12 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 		dispatch := time.Now()
 		if s.lookaheadDelay(stream, dispatch, true) > 0 {
 			return false, errLookaheadBudget
+		}
+		if stream != nil {
+			stream.burst = false
+		}
+		if createAttempts != nil {
+			*createAttempts -= 1
 		}
 		dispatched = true
 		if tracing && (upload != nil || trace.op == "upload" || trace.op == "setup" || trace.op == "window_get") {
@@ -585,7 +602,7 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 		}
 		switch status {
 		case http.StatusConflict:
-			if method == http.MethodPost && ctx.Value(reservedCreateKey{}) != nil {
+			if createAttempts != nil {
 				return false, errReservedCreateExists
 			}
 		case http.StatusUnauthorized:
@@ -599,6 +616,12 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			return false, driveUploadStatus(status) // Do not surface a session URI supplied in a provider error body.
 		}
 		err = fmt.Errorf("Drive %s: HTTP %d: %s", method, status, detail)
+		if read && status == http.StatusForbidden {
+			if bodyErr != nil && !isPermanentAdapterError(bodyErr) {
+				return true, err // An interrupted error body may have omitted a quota reason.
+			}
+			return false, permanentAdapterError(err)
+		}
 		if !read && (status == 400 || status == 403 || status == 413) {
 			return false, rejectedWrite{err}
 		}
@@ -627,7 +650,7 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			stream.stalled = stream.lane
 			return nil, err // Resume from the first undelivered byte on another connection.
 		}
-		if err == nil || !retry || attempt == driveMaxAttempts || ctx.Err() != nil {
+		if err == nil || !retry || attempt == driveMaxAttempts || ctx.Err() != nil || createAttempts != nil && *createAttempts == 0 {
 			if err != nil && !read && (retry || !dispatched) && !isAuthError(err) {
 				return nil, rejectedWrite{err}
 			}
@@ -719,10 +742,28 @@ func (s *driveStorage) confirmFileMutation(ctx context.Context, id string, f dri
 		verify, cancel := context.WithTimeout(ctx, left)
 		stored, e := s.metadata(verify, id, f.Name)
 		cancel()
-		if e == nil && !stored.Trashed && stored.ID != "" && (f.Description != "" && stored.Description == f.Description || covered(stored)) {
-			return stored.ID, nil // metadata checked the requested ID or exact scoped name.
+		if e == nil {
+			same := f.Description != "" && stored.Description == f.Description
+			if same || covered != nil && covered(stored) {
+				if stored.Trashed || !driveIDPattern.MatchString(stored.ID) || f.Name != "" && stored.Name != f.Name {
+					return "", errDriveScope
+				}
+				if f.MimeType != "" && (!stored.validMedia() || same && stored.MimeType != f.MimeType ||
+					len(stored.Parents) != 1 || stored.Parents[0] != s.folder) {
+					return "", errDriveScope
+				}
+				for key, value := range f.Properties {
+					if stored.Properties[key] != value {
+						return "", errDriveScope
+					}
+				}
+				return stored.ID, nil
+			}
+			if f.ID != "" {
+				return "", errDriveScope // The reserved ID already belongs to a different generation.
+			}
 		}
-		if isAuthError(e) || e == errDriveScope {
+		if isAuthError(e) || e == errDriveScope || isPermanentAdapterError(e) {
 			return "", e
 		}
 		sleepContext(ctx, delay)
@@ -757,48 +798,38 @@ func (s *driveStorage) reserveSetupIDs(ctx context.Context, count int) ([]string
 // Drive pre-generated IDs make this particular POST safe to repeat. The
 // multipart body stays identical and readiness still depends on a committed file.
 func (s *driveStorage) commitReservedSetup(ctx context.Context, target, contentType string, body net.Buffers, file driveFile, covered func(driveFile) bool) (string, error) {
-	ctx = context.WithValue(ctx, reservedCreateKey{}, true)
-	var lastError error
-	for range 2 {
-		data, err := s.request(ctx, metadataLane, http.MethodPost, target, contentType, body, 4096, nil)
+	attempts := 2
+	create := context.WithValue(ctx, reservedCreateKey{}, &attempts)
+	var unconfirmed error
+	for attempts > 0 {
+		data, err := s.request(create, metadataLane, http.MethodPost, target, contentType, body, 4096, nil)
 		if err == nil {
 			var reply driveFile
-			if json.Unmarshal(data, &reply) != nil || reply.ID != file.ID {
-				return "", errDriveScope
+			if json.Unmarshal(data, &reply) == nil && reply.ID != "" {
+				if reply.ID != file.ID {
+					return "", errDriveScope
+				}
+				return reply.ID, nil
 			}
-			return reply.ID, nil
+			unconfirmed = stderrors.New("unusable reserved create response")
+			break
 		}
-		lastError = err
 		if ctx.Err() != nil || isAuthError(err) {
 			return "", err
 		}
+		var refused rejectedWrite
+		if stderrors.As(err, &refused) {
+			if unconfirmed == nil {
+				return "", err
+			}
+			break
+		}
+		unconfirmed = err
 		if stderrors.Is(err, errReservedCreateExists) {
 			break
 		}
-		var refused rejectedWrite
-		if stderrors.As(err, &refused) {
-			return "", err
-		}
 	}
-	var stored driveFile
-	query := "?fields=id,name,parents,description,trashed,size,mimeType,properties&supportsAllDrives=true"
-	if err := s.getJSON(ctx, filesURL+"/"+url.PathEscape(file.ID)+query, 64<<10, &stored, nil); err != nil {
-		if err != errNotFound {
-			return "", err
-		}
-		return "", lastError
-	}
-	if stored.ID != file.ID || stored.Name != file.Name || stored.Trashed || len(stored.Parents) != 1 ||
-		stored.Parents[0] != s.folder || stored.Size < 0 || stored.MimeType != rawMediaType(stored.Description, stored.Size) ||
-		(stored.Description != file.Description && !covered(stored)) {
-		return "", errDriveScope
-	}
-	for key, value := range file.Properties {
-		if stored.Properties[key] != value {
-			return "", errDriveScope
-		}
-	}
-	return stored.ID, nil
+	return s.confirmFileMutation(ctx, file.ID, file, nil, covered, unconfirmed)
 }
 
 const (
@@ -896,7 +927,8 @@ func (s *driveStorage) commitResumableUpdate(ctx context.Context, id, mediaType 
 	}
 	offset := 0
 	var unconfirmed error
-	for range driveUploadMaxSteps {
+	for stalled := 0; stalled < driveUploadMaxSteps; {
+		stalled++
 		probe := unconfirmed != nil
 		var body net.Buffers
 		contentRange := fmt.Sprintf("bytes */%d", len(payload))
@@ -925,7 +957,10 @@ func (s *driveStorage) commitResumableUpdate(ctx context.Context, id, mediaType 
 					return driveUploadTransportError{err}
 				}
 				var reply driveFile
-				if json.Unmarshal(data, &reply) != nil || reply.ID != id {
+				if json.Unmarshal(data, &reply) != nil || reply.ID == "" {
+					return driveUploadAmbiguity{stderrors.New("unusable resumable completion response")}
+				}
+				if reply.ID != id {
 					return errDriveScope
 				}
 				completed = true
@@ -937,11 +972,14 @@ func (s *driveStorage) commitResumableUpdate(ctx context.Context, id, mediaType 
 			if ctx.Err() != nil {
 				return "", context.Cause(ctx)
 			}
-			if probe && stderrors.Is(err, errNotFound) {
-				return "", driveUploadAmbiguity{err}
+			if !driveUploadResponseUncertain(err) {
+				status, _ := stderrors.AsType[driveUploadStatus](err)
+				if probe && !isAuthError(err) && err != errDriveScope && status != http.StatusForbidden {
+					err = driveUploadAmbiguity{err}
+				}
+				return "", err
 			}
-			var refused rejectedWrite
-			if !driveUploadResponseUncertain(err) || !probe && stderrors.As(err, &refused) {
+			if _, refused := stderrors.AsType[rejectedWrite](err); !probe && refused {
 				return "", err
 			}
 			unconfirmed = err // Ask the same session what it committed before sending any bytes again.
@@ -949,6 +987,9 @@ func (s *driveStorage) commitResumableUpdate(ctx context.Context, id, mediaType 
 		}
 		if completed {
 			return id, nil
+		}
+		if next > offset {
+			stalled = 0
 		}
 		offset, unconfirmed = next, nil
 	}
@@ -961,7 +1002,7 @@ func (s *driveStorage) commitResumableUpdate(ctx context.Context, id, mediaType 
 func (s *driveStorage) metadata(ctx context.Context, id, name string) (driveFile, error) {
 	if id != "" {
 		var f driveFile
-		err := s.getJSON(ctx, filesURL+"/"+url.PathEscape(id)+"?fields=id,name,description,trashed,properties&supportsAllDrives=true", 64<<10, &f, nil)
+		err := s.getJSON(ctx, filesURL+"/"+url.PathEscape(id)+"?fields=id,name,parents,description,trashed,size,mimeType,properties&supportsAllDrives=true", 64<<10, &f, nil)
 		if err == nil && f.ID != id {
 			return driveFile{}, errDriveScope
 		}
@@ -971,7 +1012,7 @@ func (s *driveStorage) metadata(ctx context.Context, id, name string) (driveFile
 	if len(parts) != 3 {
 		return driveFile{}, errDriveScope
 	}
-	entries, err := s.lookup(ctx, strings.Join(parts[:2], "/"), false) // Resolve a lost create by its unique name.
+	entries, err := s.lookup(ctx, strings.Join(parts[:2], "/"), true) // A lost create needs the scoped media metadata.
 	return entries.at(name), err
 }
 
