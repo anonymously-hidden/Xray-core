@@ -235,10 +235,16 @@ func (s *rawStream) poll(endReads context.CancelFunc) (err error) {
 	defer func() { s.failOn(err) }()
 	tick := time.Tick(rawListInterval)
 	key := s.slot(clientBank, 0).key
-	listCtx := traceDrive(s.ctx, sessionPrefix(s.session), "", "list")
+	path := sessionPrefix(s.session)
+	listCtx := traceDrive(s.ctx, path, "", "list")
+	_, tracing := listCtx.Value(driveTraceKey{}).(driveTrace)
+	var clock drivePollClock
 	for s.ctx.Err() == nil {
 		start := time.Now()
-		entries, err := s.store.lookup(listCtx, sessionPrefix(s.session), s.local == serverBank)
+		if tracing {
+			clock.sample(listCtx, path, start)
+		}
+		entries, err := s.store.lookup(listCtx, path, s.local == serverBank)
 		if err != nil {
 			return err
 		}
@@ -715,7 +721,7 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 			if w.paused != nil {
 				close(w.paused)
 				w.paused = nil
-				batch = int(max(1, min(int64(initial), progress+int64(initial)-seq+1)))
+				batch = int(max(1, min(rawInitialSlots, progress+int64(initial)-seq+1)))
 				tick.Reset(rawTick)
 				stage = "read_rephase"
 			}
@@ -831,6 +837,14 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, burst
 	prefix := rawMIME + "data-" + number + "-"
 	padPrefix := rawMIME + "pad-" + number + "-"
 	read := &mediaRead{head: job.head, store: s.store, burst: burst}
+	read.listed = func() bool {
+		view := s.view.Load()
+		if view == nil {
+			return false
+		}
+		description := view.files.at(job.key).Description
+		return description == "data:"+number || description == "pad:"+number
+	}
 	read.consume = func(resp *http.Response) (err error) {
 		complete, err = job.receive(resp, prefix, padPrefix)
 		return err
@@ -845,8 +859,7 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, burst
 			job.Unlock()
 			// Try a known ID without LIST. Once it returns old media, save the
 			// speculative budget for useful reads until this generation is seen.
-			description := view.files.at(job.key).Description
-			if (resume != nil || reportedStale && job.body == nil) && description != "data:"+number && description != "pad:"+number {
+			if (resume != nil || reportedStale && job.body == nil) && !read.listed() {
 				select {
 				case <-view.next:
 				case <-resume:

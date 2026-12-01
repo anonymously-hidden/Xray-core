@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,6 +56,7 @@ type mediaRead struct {
 	head          <-chan struct{}
 	store         *driveStorage
 	burst         bool // The initial GET can use the profile's startup allowance.
+	listed        func() bool
 	consume       func(*http.Response) error
 }
 
@@ -89,7 +92,7 @@ type driveShared struct {
 	permits                  [laneCount]chan struct{}
 	windowGets               chan struct{} // Continuous polling must not occupy publication permits.
 	headMedia                chan struct{} // reserved HTTP permits, same media pool
-	lookaheadTurn            chan struct{} // Oldest queued lookahead gets the next start.
+	lookahead                lookaheadQueue
 	oauth                    atomic.Pointer[driveToken]
 	mu                       sync.Mutex
 	coolUntil                time.Time
@@ -115,9 +118,8 @@ func newDriveStorage(settings *internet.MemoryStreamConfig, config *Config) (*dr
 			"client_id": {config.Secrets[0]}, "client_secret": {config.Secrets[1]},
 			"refresh_token": {config.Secrets[2]}, "grant_type": {"refresh_token"},
 		}.Encode(),
-		tokenLock:     make(chan struct{}, 1),
-		headMedia:     make(chan struct{}, min(4, mediaConns)),
-		lookaheadTurn: make(chan struct{}, 1),
+		tokenLock: make(chan struct{}, 1),
+		headMedia: make(chan struct{}, min(4, mediaConns)),
 	}}
 	if s.folder == "appDataFolder" {
 		s.space = s.folder
@@ -305,6 +307,51 @@ func (s *driveStorage) startDelay(now time.Time) time.Duration {
 	return 0
 }
 
+type lookaheadWaiter struct {
+	turn   chan struct{}
+	listed func() bool
+}
+
+type lookaheadQueue struct {
+	sync.Mutex
+	waiters []*lookaheadWaiter // Index zero holds the turn until dispatch.
+}
+
+func (q *lookaheadQueue) wait(ctx context.Context, read *mediaRead) func() {
+	if read == nil || ctx.Err() != nil || isClosedChan(read.head) {
+		return nil
+	}
+	w := &lookaheadWaiter{turn: make(chan struct{}), listed: read.listed}
+	q.Lock()
+	q.waiters = append(q.waiters, w)
+	if len(q.waiters) == 1 {
+		close(w.turn)
+	}
+	q.Unlock()
+	release := func() {
+		q.Lock()
+		defer q.Unlock()
+		i := slices.Index(q.waiters, w)
+		q.waiters = slices.Delete(q.waiters, i, i+1)
+		if i == 0 && len(q.waiters) > 0 {
+			// Recheck the listing now: a blind read may have become useful while queued.
+			next := max(0, slices.IndexFunc(q.waiters, func(w *lookaheadWaiter) bool { return w.listed != nil && w.listed() }))
+			owner := q.waiters[next]
+			copy(q.waiters[1:next+1], q.waiters[:next])
+			q.waiters[0] = owner
+			close(owner.turn)
+		}
+	}
+	select {
+	case <-w.turn:
+		return release
+	case <-read.head:
+	case <-ctx.Done():
+	}
+	release()
+	return nil
+}
+
 func (s *driveStorage) lookaheadDelay(stream *mediaRead, now time.Time, dispatch bool) time.Duration {
 	if stream == nil {
 		return 0
@@ -413,6 +460,45 @@ var (
 )
 
 type driveClock struct{ served, observed time.Time } // Drive and local times at header arrival.
+
+type drivePollClock struct {
+	at   time.Time
+	boot time.Duration
+}
+
+func driveBootTime() time.Duration {
+	if runtime.GOOS != "linux" {
+		return 0
+	}
+	data, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	// The first field includes suspended time, unlike the monotonic clock.
+	var seconds float64
+	if _, err := fmt.Sscan(string(data), &seconds); err != nil {
+		return 0
+	}
+	return time.Duration(seconds * float64(time.Second))
+}
+
+func (c *drivePollClock) sample(ctx context.Context, slot string, now time.Time) {
+	boot := driveBootTime()
+	if !c.at.IsZero() {
+		elapsed := now.Sub(c.at)
+		wall := now.Round(0).Sub(c.at.Round(0))
+		gap := wall - elapsed
+		if gap >= 500*time.Millisecond || gap <= -500*time.Millisecond {
+			var bootElapsed any = "-"
+			if c.boot != 0 && boot != 0 {
+				bootElapsed = boot - c.boot
+			}
+			driveEvent(ctx, slot, "", "clock_gap", " since=", c.at.UTC().Format(time.RFC3339Nano),
+				" wall_elapsed=", wall, " mono_elapsed=", elapsed, " boot_elapsed=", bootElapsed, " wall_gap=", gap)
+		}
+	}
+	c.at, c.boot = now, boot
+}
 
 type (
 	driveTraceKey struct{}
@@ -550,14 +636,12 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 	send := func(queued time.Time, attempt int, waits *driveAdmission) (retry bool, sendErr error) {
 		dispatched = false
 		beforeLookahead := time.Now()
-		queuedRead := stream != nil && sendUntil(ctx, s.lookaheadTurn, struct{}{}, stream.head, nil) == nil
-		if queuedRead {
-			defer func() {
-				if queuedRead {
-					<-s.lookaheadTurn
-				}
-			}()
-		}
+		releaseLookahead := s.lookahead.wait(ctx, stream)
+		defer func() {
+			if releaseLookahead != nil {
+				releaseLookahead()
+			}
+		}()
 		if err := s.waitLookahead(ctx, stream); err != nil {
 			return false, err
 		}
@@ -622,9 +706,9 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			waits.rechecks++
 			return false, errLookaheadBudget
 		}
-		if queuedRead {
-			<-s.lookaheadTurn // Only admission is ordered; responses may overlap.
-			queuedRead = false
+		if releaseLookahead != nil {
+			releaseLookahead() // Only admission is ordered; responses may overlap.
+			releaseLookahead = nil
 		}
 		if stream != nil {
 			stream.burst = false
@@ -636,6 +720,7 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 		var wire *driveWireTrace
 		var requestID uint64
 		head := stream != nil && isClosedChan(stream.head)
+		listed := tracing && stream != nil && stream.listed != nil && stream.listed()
 		if tracing {
 			wire = new(driveWireTrace)
 			req = req.WithContext(httptrace.WithClientTrace(req.Context(), wire.hooks()))
@@ -672,7 +757,7 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 						if resp != nil {
 							media = driveMediaTag(resp.Header.Get("Content-Type"))
 						}
-						fields = append(fields, " head=", head, " media=", media)
+						fields = append(fields, " head=", head, " listed=", listed, " media=", media)
 					}
 					if clockJump {
 						fields = append(fields, " wall_gap=", wallGap)

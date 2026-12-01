@@ -71,7 +71,8 @@ the exact generation or it reaches the ordered head. The head retries stale
 responses at 100 ms intervals or as soon as a slower GET returns. If three
 session LISTs show no advance and media reads make no progress, the clock
 stops scheduling ahead of the next unseen sequence. Progress rephases the
-clock for a bounded catch-up batch. A permission refusal without a quota
+clock and can catch up by up to ten positions when LIST already sees a backlog,
+even with a smaller initial offset. A permission refusal without a quota
 reason ends the read.
 
 The reader checks the expected generation and size in the media type, along
@@ -112,10 +113,12 @@ sweeps. It also sets the no-progress allowance for ordered slots and drains,
 with a minimum of one minute.
 
 While Drive is healthy, lookahead media GETs queue for a shared 125 ms start
-budget per profile. Initial and recovery batches can borrow when their turn
-comes. The turn ends at dispatch, so responses can overlap. The ordered head
-bypasses the queue and its budget. Other requests start as soon as capacity and
-an OAuth token are available.
+budget per profile. When a turn opens, reads whose exact generation is visible
+in LIST go before blind reads. Existing turns are allowed to dispatch; within
+each group requests retain their queue order. Initial and recovery batches can
+borrow when their turn comes. The turn ends at dispatch, so responses can
+overlap. The ordered head bypasses the queue and its budget. Other requests
+start as soon as capacity and an OAuth token are available.
 Window GETs and publications use separate permits on the same media connections;
 the ordered head retains reserved capacity. Drive quota responses pause requests
 for that profile, honor `Retry-After` and space starts during recovery. While
@@ -146,7 +149,8 @@ produce a large wall gap across several independent requests.
 | `frontier_wait`, `frontier_wait_done` | A new sequence is waiting for sequence N−32 to complete both its upload and exact receipt. |
 | `http_dispatch`, `http` | Match `request` within one peer's process. `dispatch_at` on the result also records the start if its dispatch event is absent. `admit` includes `lookahead_wait` (healthy read pacing), `permit_wait` (capacity and recovery turns), and `oauth_gate_wait` (shared admission, quota cooldown and token refresh). `rechecks` counts lost lookahead starts before dispatch. |
 | HTTP transport fields | `conn_after`, `sent_after` and `first_byte_after` are elapsed times from dispatch to connection acquisition, request written and first response byte. `reused` reports whether the connection was reused. `-` means a callback did not report that phase. `headers` covers dispatch through response headers; `consume` covers the rest of the response. `wall_gap` is logged when wall elapsed time differs from monotonic elapsed time by at least 500 ms. |
-| Media GET fields | `pub=seq:N` is the expected generation. `head` is the read's role at dispatch. `media` is the generation in the response's XDrive media type, or `-` if absent or unrecognized. A successful HTTP status can still return an older generation. |
+| Media GET fields | `pub=seq:N` is the expected generation. `head` and `listed` report the role and exact LIST visibility at dispatch. `media` is the generation in the response's XDrive media type, or `-` if absent or unrecognized. A successful HTTP status can still return an older generation. |
+| `clock_gap` | Successive session poll starts disagree by at least 500 ms in wall and monotonic elapsed time. On Linux, `boot_elapsed` includes suspend time; compare it with `wall_elapsed` and `mono_elapsed`. A `-` means the boot clock was unavailable. |
 | `upload_done` | The publication write returned, including any confirmation after an ambiguous response. `ok` reports success. |
 | `discovered`, `listed`, `window_wait_id` | Initial server discovery, a revision visible in a session LIST, or a worker waiting to learn its slot's identity. A known-ID GET does not require a `listed` event. |
 | `window_stale`, `window_verified`, `window_head_gap` | First stale response for a sequence, completed and length-checked media, or a verified successor waiting on the ordered head. |
@@ -161,12 +165,12 @@ events contain sizes and protocol tags, with no payloads, credentials or file ID
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **3,150** physical lines. Ranges are inclusive
+The formatted inventory counts **3,248** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 1310 |
+| `drive.go` | whole file | 1395 |
 | `client.go` | whole file | 440 |
 | `conn.go` | 7–8, 30, 58–64, 125–153, 155–161, 192–196, 198–233 | 87 |
 | `xdrive.go` | 4, 9, 12, 112–145, 153–159, 165–167, 169–172, 191–194, 203–230, 232–308, 310–328, 330–371, 377–384 | 229 |
@@ -175,5 +179,5 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 55 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 958 |
-| **Total** | | **3150** |
+| `raw.go` | whole file | 971 |
+| **Total** | | **3248** |
