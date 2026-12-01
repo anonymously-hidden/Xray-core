@@ -516,14 +516,25 @@ type driveWireTrace struct {
 	sync.Mutex
 	conn, sent, firstByte time.Time
 	reused                bool
+	connection            uint64
+	acquisitions          int
 }
 
 func (t *driveWireTrace) hooks() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			conn := info.Conn
+			if tlsConn, ok := conn.(interface{ NetConn() net.Conn }); ok {
+				conn = tlsConn.NetConn()
+			}
 			t.Lock()
 			t.conn, t.reused = time.Now(), info.Reused
 			t.sent, t.firstByte = time.Time{}, time.Time{}
+			t.connection = 0
+			if tcp, ok := conn.(*ctxConn); ok {
+				t.connection = tcp.id
+			}
+			t.acquisitions++
 			t.Unlock()
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
@@ -554,7 +565,14 @@ func (t *driveWireTrace) fields(dispatch time.Time) []any {
 	if !t.conn.IsZero() {
 		reused = t.reused
 	}
-	return []any{" conn_after=", offset(t.conn), " reused=", reused, " sent_after=", offset(t.sent), " first_byte_after=", offset(t.firstByte)}
+	var connection any = "-"
+	if t.connection != 0 {
+		connection = t.connection
+	}
+	return []any{
+		" conn_after=", offset(t.conn), " reused=", reused, " sent_after=", offset(t.sent), " first_byte_after=", offset(t.firstByte),
+		" conn_id=", connection, " conn_acquisitions=", t.acquisitions,
+	}
 }
 
 // Only report the protocol tag. An arbitrary provider header is not log data.

@@ -31,6 +31,7 @@ import (
 var (
 	errStalled       = errors.New("the request made no progress")
 	errSessionClosed = errors.New("the session is closed")
+	tcpConnectionID  atomic.Uint64
 )
 
 type serviceTransport struct {
@@ -217,7 +218,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 		return serviceDial(connCtx, streamSettings, func(ctx context.Context, raw net.Conn, host net.Destination) (net.Conn, error) {
 			closeSocket := sync.OnceValue(raw.Close)
 			stop := context.AfterFunc(connCtx, func() { closeSocket() })
-			conn := &ctxConn{Conn: raw, stop: stop, closeSocket: closeSocket}
+			conn := &ctxConn{Conn: raw, id: tcpConnectionID.Add(1), stop: stop, closeSocket: closeSocket}
 			if !secure {
 				return conn, nil
 			}
@@ -327,6 +328,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 
 type ctxConn struct {
 	net.Conn
+	id          uint64 // Process-local; contains no endpoint information.
 	stop        func() bool
 	closeSocket func() error
 }

@@ -72,7 +72,9 @@ responses at 100 ms intervals or as soon as a slower GET returns. If three
 session LISTs show no advance and media reads make no progress, the clock
 stops scheduling ahead of the next unseen sequence. Progress rephases the
 clock and can catch up by up to ten positions when LIST already sees a backlog,
-even with a smaller initial offset. A permission refusal without a quota
+even with a smaller initial offset. A fresh LIST with ten consecutive unscheduled
+generations also triggers a catch-up batch, even if the reader is still active.
+The 100 ms clock restarts from that batch. A permission refusal without a quota
 reason ends the read.
 
 The reader checks the expected generation and size in the media type, along
@@ -149,12 +151,13 @@ produce a large wall gap across several independent requests.
 | `frontier_wait`, `frontier_wait_done` | A new sequence is waiting for sequence N−32 to complete both its upload and exact receipt. |
 | `http_dispatch`, `http` | Match `request` within one peer's process. `dispatch_at` on the result also records the start if its dispatch event is absent. `admit` includes `lookahead_wait` (healthy read pacing), `permit_wait` (capacity and recovery turns), and `oauth_gate_wait` (shared admission, quota cooldown and token refresh). `rechecks` counts lost lookahead starts before dispatch. |
 | HTTP transport fields | `conn_after`, `sent_after` and `first_byte_after` are elapsed times from dispatch to connection acquisition, request written and first response byte. `reused` reports whether the connection was reused. `-` means a callback did not report that phase. `headers` covers dispatch through response headers; `consume` covers the rest of the response. `wall_gap` is logged when wall elapsed time differs from monotonic elapsed time by at least 500 ms. |
+| HTTP connection fields | `conn_id` identifies the last TCP transport connection within one Xray process, or `-` if unavailable. With a dialer proxy it identifies the local stream. `conn_acquisitions` counts reported connection acquisitions for that request, including internal transport retries. A completed local request write does not establish when Drive received it or committed the publication. |
 | Media GET fields | `pub=seq:N` is the expected generation. `head` and `listed` report the role and exact LIST visibility at dispatch. `media` is the generation in the response's XDrive media type, or `-` if absent or unrecognized. A successful HTTP status can still return an older generation. |
 | `clock_gap` | Successive session poll starts disagree by at least 500 ms in wall and monotonic elapsed time. On Linux, `boot_elapsed` includes suspend time; compare it with `wall_elapsed` and `mono_elapsed`. A `-` means the boot clock was unavailable. |
 | `upload_done` | The publication write returned, including any confirmation after an ambiguous response. `ok` reports success. |
 | `discovered`, `listed`, `window_wait_id` | Initial server discovery, a revision visible in a session LIST, or a worker waiting to learn its slot's identity. A known-ID GET does not require a `listed` event. |
 | `window_stale`, `window_verified`, `window_head_gap` | First stale response for a sequence, completed and length-checked media, or a verified successor waiting on the ordered head. |
-| `read_pause`, `read_rephase` | Scheduling ahead paused or resumed; shows the latest observed sequence and queued jobs. `read_rephase` also reports the catch-up batch size. |
+| `read_pause`, `read_rephase` | Scheduling paused after unchanged listings, resumed after progress, or caught up to a newly listed backlog (`source=list_backlog`). Reports the latest observed sequence and queued jobs; `read_rephase` also reports the catch-up batch size. |
 | `output_wait` | Ordered bytes were ready when the local output queue was full. |
 | `first_output` | First bytes handed to the local ordered stream. For a streamed head this can precede `window_verified`; a buffered successor can finish its GET before output. Idle padding does not emit this event. |
 | `receipt_start`, `receipt_done`, `receipt_seen` | Ordered consumption allowed the ACK, its write returned, or the sender observed the exact tag in a listing. |
@@ -165,13 +168,13 @@ events contain sizes and protocol tags, with no payloads, credentials or file ID
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **3,248** physical lines. Ranges are inclusive
+The formatted inventory counts **3,295** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 1395 |
-| `client.go` | whole file | 440 |
+| `drive.go` | whole file | 1413 |
+| `client.go` | whole file | 442 |
 | `conn.go` | 7–8, 30, 58–64, 125–153, 155–161, 192–196, 198–233 | 87 |
 | `xdrive.go` | 4, 9, 12, 112–145, 153–159, 165–167, 169–172, 191–194, 203–230, 232–308, 310–328, 330–371, 377–384 | 229 |
 | `params.go` |  | 0 |
@@ -179,5 +182,5 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 55 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 971 |
-| **Total** | | **3248** |
+| `raw.go` | whole file | 998 |
+| **Total** | | **3295** |

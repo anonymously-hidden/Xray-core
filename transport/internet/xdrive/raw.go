@@ -74,6 +74,14 @@ type rawView struct {
 	ended, gone bool
 }
 
+func (v *rawView) lists(key, number string) bool {
+	if v == nil {
+		return false
+	}
+	f := v.files[key]
+	return f != nil && (f.Description == "data:"+number || f.Description == "pad:"+number)
+}
+
 // The client can observe an ID in LIST before its create returns. Both must
 // agree; only the create response (or a server LIST) releases the slot for I/O.
 type rawSlot struct {
@@ -697,6 +705,16 @@ func (s *rawStream) readPublications(ctx context.Context) {
 	}
 }
 
+func (s *rawStream) listsBacklog(view *rawView, seq int64) bool {
+	for offset := range rawInitialSlots {
+		n := seq + int64(offset)
+		if !view.lists(s.slot(s.local.peer(), n).key, strconv.FormatInt(n, 10)) {
+			return false
+		}
+	}
+	return true
+}
+
 // Starts are clocked independently of delivery. Only setup and recovery catch
 // up in a batch; a pending GET keeps its own sequence through retries.
 func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs chan<- *rawWindowJob) {
@@ -714,23 +732,37 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 	const pauseAfterLists = 3
 	for ctx.Err() == nil {
 		view := s.view.Load()
+		freshList := lastView != nil && view != lastView
 		w.Lock()
 		progress := max(s.inbound.Load(), w.through)
+		// Ten exact generations in one snapshot take precedence over pausing
+		// after unchanged high-water marks. LIST can fill holes below that mark.
+		catchUp := freshList && progress-seq+1 >= rawInitialSlots && len(jobs) < cap(jobs) && s.listsBacklog(view, seq)
 		stage := ""
-		if progress > lastProgress {
-			if w.paused != nil {
-				close(w.paused)
-				w.paused = nil
+		source := ""
+		if progress > lastProgress || catchUp {
+			switch {
+			case catchUp:
+				batch, source = rawInitialSlots, "list_backlog"
+			case w.paused != nil:
 				batch = int(max(1, min(rawInitialSlots, progress+int64(initial)-seq+1)))
+				source = "progress"
+			}
+			if source != "" {
+				if w.paused != nil {
+					close(w.paused)
+					w.paused = nil
+				}
 				tick.Reset(rawTick)
 				stage = "read_rephase"
 			}
 			lastProgress, unchanged = progress, 0
-		} else if lastView != nil && view != lastView {
+		} else if freshList {
 			unchanged++
 			if unchanged == pauseAfterLists {
 				w.paused = make(chan struct{})
 				stage = "read_pause"
+				source = "unchanged_lists"
 			}
 		}
 		paused := w.paused != nil
@@ -744,7 +776,7 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 		}
 		batch = int(max(0, min(int64(batch), last-seq+1)))
 		if stage != "" {
-			driveEvent(ctx, s.slot(s.local.peer(), seq).key, "seq:"+strconv.FormatInt(seq, 10), stage, " visible=", progress, " queued=", len(jobs), " batch=", batch)
+			driveEvent(ctx, s.slot(s.local.peer(), seq).key, "seq:"+strconv.FormatInt(seq, 10), stage, " visible=", progress, " queued=", len(jobs), " batch=", batch, " source=", source)
 		}
 		for i := 0; i < batch && len(jobs) < cap(jobs); i++ {
 			j := &rawWindowJob{seq: seq, rawSlot: s.slot(s.local.peer(), seq), receiveWindow: w, head: make(chan struct{})}
@@ -838,12 +870,7 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, burst
 	padPrefix := rawMIME + "pad-" + number + "-"
 	read := &mediaRead{head: job.head, store: s.store, burst: burst}
 	read.listed = func() bool {
-		view := s.view.Load()
-		if view == nil {
-			return false
-		}
-		description := view.files.at(job.key).Description
-		return description == "data:"+number || description == "pad:"+number
+		return s.view.Load().lists(job.key, number)
 	}
 	read.consume = func(resp *http.Response) (err error) {
 		complete, err = job.receive(resp, prefix, padPrefix)
