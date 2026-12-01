@@ -868,7 +868,7 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, burst
 	var failingSince time.Time
 	prefix := rawMIME + "data-" + number + "-"
 	padPrefix := rawMIME + "pad-" + number + "-"
-	read := &mediaRead{head: job.head, store: s.store, burst: burst}
+	read := &mediaRead{window: job.receiveWindow, seq: job.seq, head: job.head, store: s.store, burst: burst}
 	read.listed = func() bool {
 		return s.view.Load().lists(job.key, number)
 	}

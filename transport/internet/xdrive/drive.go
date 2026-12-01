@@ -53,6 +53,8 @@ type (
 
 type mediaRead struct {
 	lane, stalled *connLane // This span's last GET and the lane to skip on its next attempt.
+	window        *receiveWindow
+	seq           int64
 	head          <-chan struct{}
 	store         *driveStorage
 	burst         bool // The initial GET can use the profile's startup allowance.
@@ -308,8 +310,8 @@ func (s *driveStorage) startDelay(now time.Time) time.Duration {
 }
 
 type lookaheadWaiter struct {
-	turn   chan struct{}
-	listed func() bool
+	turn chan struct{}
+	read *mediaRead
 }
 
 type lookaheadQueue struct {
@@ -321,7 +323,7 @@ func (q *lookaheadQueue) wait(ctx context.Context, read *mediaRead) func() {
 	if read == nil || ctx.Err() != nil || isClosedChan(read.head) {
 		return nil
 	}
-	w := &lookaheadWaiter{turn: make(chan struct{}), listed: read.listed}
+	w := &lookaheadWaiter{turn: make(chan struct{}), read: read}
 	q.Lock()
 	q.waiters = append(q.waiters, w)
 	if len(q.waiters) == 1 {
@@ -334,8 +336,23 @@ func (q *lookaheadQueue) wait(ctx context.Context, read *mediaRead) func() {
 		i := slices.Index(q.waiters, w)
 		q.waiters = slices.Delete(q.waiters, i, i+1)
 		if i == 0 && len(q.waiters) > 0 {
-			// Recheck the listing now: a blind read may have become useful while queued.
-			next := max(0, slices.IndexFunc(q.waiters, func(w *lookaheadWaiter) bool { return w.listed != nil && w.listed() }))
+			// Pick the first window with listed data, then prefer its earliest
+			// sequence without changing that window's place in line.
+			next := slices.IndexFunc(q.waiters, func(w *lookaheadWaiter) bool {
+				return w.read.listed != nil && w.read.listed()
+			})
+			if next < 0 {
+				next = 0
+			} else if window := q.waiters[next].read.window; window != nil {
+				earliest := next
+				for i := next + 1; i < len(q.waiters); i++ {
+					r := q.waiters[i].read
+					if r.window == window && r.seq < q.waiters[earliest].read.seq && r.listed != nil && r.listed() {
+						earliest = i
+					}
+				}
+				q.waiters[next], q.waiters[earliest] = q.waiters[earliest], q.waiters[next]
+			}
 			owner := q.waiters[next]
 			copy(q.waiters[1:next+1], q.waiters[:next])
 			q.waiters[0] = owner
@@ -1049,7 +1066,7 @@ func (s *driveStorage) commitReservedSetup(ctx context.Context, target, contentT
 }
 
 const (
-	driveUploadMinSize        = 256 << 10
+	driveUploadMinSize        = 512 << 10 // Keep sub-segment writes to one request.
 	driveUploadAttemptTimeout = 12 * time.Second
 	driveUploadMaxSteps       = 8
 )

@@ -51,7 +51,7 @@ be complete when N ≥ 32. For example, 580 bytes at sequence 101 use
 `application/x-xdrive-data-101-580`. The body has no XDrive header, CRC or FIN;
 the description contains no payload.
 
-Existing data files use resumable uploads for writes of at least 256 KiB. A
+Existing data files use resumable uploads for writes of at least 512 KiB. A
 metadata PATCH opens the session and a PUT sends the bytes. After an uncertain
 PUT, XDrive probes that same session before resending a suffix. If completion
 cannot be confirmed through the session, eligible ambiguous outcomes use file
@@ -116,9 +116,10 @@ with a minimum of one minute.
 
 While Drive is healthy, lookahead media GETs queue for a shared 125 ms start
 budget per profile. When a turn opens, reads whose exact generation is visible
-in LIST go before blind reads. Existing turns are allowed to dispatch; within
-each group requests retain their queue order. Initial and recovery batches can
-borrow when their turn comes. The turn ends at dispatch, so responses can
+in LIST go before blind reads. The first waiting session with a listed read
+uses its turn for its earliest listed sequence. Blind reads retain their queue
+order, and an already granted turn can dispatch. Initial and recovery batches
+can borrow when their turn comes. The turn ends at dispatch, so responses can
 overlap. The ordered head bypasses the queue and its budget. Other requests
 start as soon as capacity and an OAuth token are available.
 Window GETs and publications use separate permits on the same media connections;
@@ -168,12 +169,12 @@ events contain sizes and protocol tags, with no payloads, credentials or file ID
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **3,295** physical lines. Ranges are inclusive
+The formatted inventory counts **3,312** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 1413 |
+| `drive.go` | whole file | 1430 |
 | `client.go` | whole file | 442 |
 | `conn.go` | 7–8, 30, 58–64, 125–153, 155–161, 192–196, 198–233 | 87 |
 | `xdrive.go` | 4, 9, 12, 112–145, 153–159, 165–167, 169–172, 191–194, 203–230, 232–308, 310–328, 330–371, 377–384 | 229 |
@@ -183,4 +184,4 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
 | `raw.go` | whole file | 998 |
-| **Total** | | **3295** |
+| **Total** | | **3312** |
