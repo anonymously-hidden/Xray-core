@@ -708,31 +708,32 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 		view := s.view.Load()
 		w.Lock()
 		progress := max(s.inbound.Load(), w.through)
-		rephased := false
+		stage := ""
 		if progress > lastProgress {
 			if w.paused != nil {
 				close(w.paused)
 				w.paused = nil
 				batch = int(max(1, min(int64(initial), progress+int64(initial)-seq+1)))
 				tick.Reset(rawTick)
-				rephased = true
+				stage = "read_rephase"
 			}
 			lastProgress, unchanged = progress, 0
 		} else if lastView != nil && view != lastView {
 			unchanged++
 			if unchanged == pauseAfterLists {
 				w.paused = make(chan struct{})
+				stage = "read_pause"
 			}
 		}
 		paused := w.paused != nil
 		w.Unlock()
-		if rephased {
-			driveEvent(ctx, s.slot(s.local.peer(), seq).key, "seq:"+strconv.FormatInt(seq, 10), "read_rephase", " visible=", progress, " batch=", batch)
-		}
 		lastView = view
 		// Leave a direct read outstanding while LIST sees no new data.
 		if paused && seq > lastProgress+1 {
 			batch = 0
+		}
+		if stage != "" {
+			driveEvent(ctx, s.slot(s.local.peer(), seq).key, "seq:"+strconv.FormatInt(seq, 10), stage, " visible=", progress, " queued=", len(jobs), " batch=", batch)
 		}
 		for i := 0; i < batch && len(jobs) < cap(jobs); i++ {
 			j := &rawWindowJob{seq: seq, rawSlot: s.slot(s.local.peer(), seq), receiveWindow: w, head: make(chan struct{})}
@@ -758,6 +759,7 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 func (s *rawStream) deliverHead(ctx context.Context, job *rawWindowJob) error {
 	sent := 0
 	var gap time.Time
+	var reportedOutputWait bool
 	for ctx.Err() == nil {
 		job.Lock()
 		prefix, done, err, through := job.prefix, job.done, job.err, job.through
@@ -769,6 +771,10 @@ func (s *rawStream) deliverHead(ctx context.Context, job *rawWindowJob) error {
 			return errBankClosed
 		}
 		if len(prefix) > sent {
+			if !reportedOutputWait && len(s.output) == cap(s.output) {
+				driveEvent(ctx, job.key, dataTag(job.seq), "output_wait", " unsent=", len(prefix)-sent)
+				reportedOutputWait = true
+			}
 			err := sendUntil(ctx, s.output, prefix[sent:], nil, s.closing)
 			if err != nil && err != io.ErrClosedPipe {
 				return err

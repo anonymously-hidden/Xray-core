@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
 	"strconv"
@@ -88,6 +89,7 @@ type driveShared struct {
 	permits                  [laneCount]chan struct{}
 	windowGets               chan struct{} // Continuous polling must not occupy publication permits.
 	headMedia                chan struct{} // reserved HTTP permits, same media pool
+	lookaheadTurn            chan struct{} // Oldest queued lookahead gets the next start.
 	oauth                    atomic.Pointer[driveToken]
 	mu                       sync.Mutex
 	coolUntil                time.Time
@@ -113,8 +115,9 @@ func newDriveStorage(settings *internet.MemoryStreamConfig, config *Config) (*dr
 			"client_id": {config.Secrets[0]}, "client_secret": {config.Secrets[1]},
 			"refresh_token": {config.Secrets[2]}, "grant_type": {"refresh_token"},
 		}.Encode(),
-		tokenLock: make(chan struct{}, 1),
-		headMedia: make(chan struct{}, min(4, mediaConns)),
+		tokenLock:     make(chan struct{}, 1),
+		headMedia:     make(chan struct{}, min(4, mediaConns)),
+		lookaheadTurn: make(chan struct{}, 1),
 	}}
 	if s.folder == "appDataFolder" {
 		s.space = s.folder
@@ -416,6 +419,71 @@ type (
 	driveTrace    struct{ slot, publication, op string }
 )
 
+var driveRequestID atomic.Uint64
+
+type driveAdmission struct {
+	lookahead, permits, oauth time.Duration
+	rechecks                  int
+}
+
+type driveWireTrace struct {
+	sync.Mutex
+	conn, sent, firstByte time.Time
+	reused                bool
+}
+
+func (t *driveWireTrace) hooks() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.Lock()
+			t.conn, t.reused = time.Now(), info.Reused
+			t.sent, t.firstByte = time.Time{}, time.Time{}
+			t.Unlock()
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				t.Lock()
+				t.sent = time.Now()
+				t.Unlock()
+			}
+		},
+		GotFirstResponseByte: func() {
+			t.Lock()
+			t.firstByte = time.Now()
+			t.Unlock()
+		},
+	}
+}
+
+func (t *driveWireTrace) fields(dispatch time.Time) []any {
+	t.Lock()
+	defer t.Unlock()
+	offset := func(at time.Time) any {
+		if at.IsZero() {
+			return "-"
+		}
+		return at.Sub(dispatch)
+	}
+	var reused any = "-"
+	if !t.conn.IsZero() {
+		reused = t.reused
+	}
+	return []any{" conn_after=", offset(t.conn), " reused=", reused, " sent_after=", offset(t.sent), " first_byte_after=", offset(t.firstByte)}
+}
+
+// Only report the protocol tag. An arbitrary provider header is not log data.
+func driveMediaTag(contentType string) string {
+	if label, ok := strings.CutPrefix(contentType, rawMIME); ok {
+		if split := strings.LastIndexByte(label, '-'); split >= 0 {
+			f := driveFile{Description: strings.Replace(label[:split], "-", ":", 1)}
+			if _, valid := f.generation(); valid {
+				return f.Description
+			}
+		}
+	}
+	return "-"
+}
+
 func driveEvent(ctx context.Context, slot, publication, stage string, fields ...any) {
 	if log.GetSeverity() >= log.Severity_Debug {
 		msg := []any{"xdrive timing slot=", slot, " pub=", publication, " stage=", stage, " at=", time.Now().UTC().Format(time.RFC3339Nano)}
@@ -479,10 +547,31 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 	if read && (trace.op == "upload" || trace.op == "receipt" || trace.op == "setup") {
 		trace.op = "confirm"
 	}
-	send := func(queued time.Time, attempt int, permit, turn chan struct{}) (retry bool, sendErr error) {
-		defer func() { <-permit }()
+	send := func(queued time.Time, attempt int, waits *driveAdmission) (retry bool, sendErr error) {
 		dispatched = false
+		beforeLookahead := time.Now()
+		queuedRead := stream != nil && sendUntil(ctx, s.lookaheadTurn, struct{}{}, stream.head, nil) == nil
+		if queuedRead {
+			defer func() {
+				if queuedRead {
+					<-s.lookaheadTurn
+				}
+			}()
+		}
+		if err := s.waitLookahead(ctx, stream); err != nil {
+			return false, err
+		}
+		beforePermit := time.Now()
+		waits.lookahead += beforePermit.Sub(beforeLookahead)
+		permit, turn, err := s.startPermits(ctx, lane, read, stream)
+		waits.permits += time.Since(beforePermit)
+		if err != nil {
+			return false, err
+		}
+		defer func() { <-permit }()
+		beforeToken := time.Now()
 		token, err := s.admit(ctx)
+		waits.oauth += time.Since(beforeToken)
 		if turn != nil {
 			<-turn // The next start can queue while this HTTP response is in flight.
 		}
@@ -530,7 +619,12 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 		}
 		dispatch := time.Now()
 		if s.lookaheadDelay(stream, dispatch, true) > 0 {
+			waits.rechecks++
 			return false, errLookaheadBudget
+		}
+		if queuedRead {
+			<-s.lookaheadTurn // Only admission is ordered; responses may overlap.
+			queuedRead = false
 		}
 		if stream != nil {
 			stream.burst = false
@@ -539,9 +633,17 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 			*createAttempts -= 1
 		}
 		dispatched = true
-		if tracing && (upload != nil || trace.op == "upload" || trace.op == "setup" || trace.op == "window_get") {
-			driveEvent(ctx, trace.slot, trace.publication, "http_dispatch", " op=", trace.op, " method=", method,
-				" attempt=", attempt, " admit=", dispatch.Sub(queued))
+		var wire *driveWireTrace
+		var requestID uint64
+		head := stream != nil && isClosedChan(stream.head)
+		if tracing {
+			wire = new(driveWireTrace)
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), wire.hooks()))
+			requestID = driveRequestID.Add(1)
+			if upload != nil || trace.op == "upload" || trace.op == "setup" || trace.op == "window_get" {
+				driveEvent(ctx, trace.slot, trace.publication, "http_dispatch", " op=", trace.op, " method=", method,
+					" attempt=", attempt, " admit=", dispatch.Sub(queued), " request=", requestID)
+			}
 		}
 		resp, err := s.clients[lane].Do(req)
 		if tracing {
@@ -553,10 +655,29 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 				proto = resp.Proto
 			}
 			defer func() {
-				if trace.op != "list" && trace.op != "setup" || sendErr != nil || time.Since(queued) >= time.Second {
-					driveEvent(ctx, trace.slot, trace.publication, "http", " op=", trace.op, " method=", method, " attempt=", attempt,
-						" status=", status, " admit=", dispatch.Sub(queued), " headers=", returned.Sub(dispatch),
-						" consume=", time.Since(returned), " ok=", sendErr == nil, " proto=", proto)
+				finished := time.Now()
+				elapsed := finished.Sub(queued)
+				wallGap := finished.Round(0).Sub(queued.Round(0)) - elapsed
+				clockJump := wallGap >= 500*time.Millisecond || wallGap <= -500*time.Millisecond
+				if trace.op != "list" && trace.op != "setup" || sendErr != nil || elapsed >= time.Second || clockJump {
+					fields := []any{
+						" op=", trace.op, " method=", method, " attempt=", attempt, " status=", status,
+						" admit=", dispatch.Sub(queued), " headers=", returned.Sub(dispatch), " consume=", finished.Sub(returned),
+						" ok=", sendErr == nil, " proto=", proto, " request=", requestID, " dispatch_at=", dispatch.UTC().Format(time.RFC3339Nano),
+						" lookahead_wait=", waits.lookahead, " permit_wait=", waits.permits, " oauth_gate_wait=", waits.oauth, " rechecks=", waits.rechecks,
+					}
+					fields = append(fields, wire.fields(dispatch)...)
+					if stream != nil {
+						media := "-"
+						if resp != nil {
+							media = driveMediaTag(resp.Header.Get("Content-Type"))
+						}
+						fields = append(fields, " head=", head, " media=", media)
+					}
+					if clockJump {
+						fields = append(fields, " wall_gap=", wallGap)
+					}
+					driveEvent(ctx, trace.slot, trace.publication, "http", fields...)
 				}
 			}()
 		}
@@ -629,19 +750,11 @@ func (s *driveStorage) requestWithUpload(ctx context.Context, lane driveLane, me
 	}
 	for attempt := 1; ; attempt++ {
 		queued := time.Now()
+		var waits driveAdmission
 		var retry bool
 		var err error
 		for {
-			// Sleep before taking a turn, an HTTP permit or the token lock. Recheck
-			// at dispatch because another tail may start while this one is admitted.
-			if err := s.waitLookahead(ctx, stream); err != nil {
-				return data, err
-			}
-			permit, turn, permitErr := s.startPermits(ctx, lane, read, stream)
-			if permitErr != nil {
-				return data, permitErr
-			}
-			retry, err = send(queued, attempt, permit, turn)
+			retry, err = send(queued, attempt, &waits)
 			if err != errLookaheadBudget {
 				break
 			}

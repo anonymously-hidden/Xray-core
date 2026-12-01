@@ -107,10 +107,11 @@ do not queue extra listings. `concurrency`, `flushIntervalMs`, `pollIntervalMs`,
 sweeps. It also sets the no-progress allowance for ordered slots and drains,
 with a minimum of one minute.
 
-While Drive is healthy, lookahead media GETs share a 125 ms start budget per
-Drive profile. The initial and recovery batches can borrow from that budget;
-the ordered head bypasses it. Other requests start as soon as capacity and an
-OAuth token are available.
+While Drive is healthy, lookahead media GETs queue for a shared 125 ms start
+budget per profile. Initial and recovery batches can borrow when their turn
+comes. The turn ends at dispatch, so responses can overlap. The ordered head
+bypasses the queue and its budget. Other requests start as soon as capacity and
+an OAuth token are available.
 Window GETs and publications use separate permits on the same media connections;
 the ordered head retains reserved capacity. Drive quota responses pause requests
 for that profile, honor `Retry-After` and space starts during recovery. While
@@ -139,26 +140,29 @@ like a long one in the timestamps.
 |---|---|
 | `scheduled` | Reports sealed application bytes, the segment limit and pending publications. A missing ID or quota cooldown can hold the subsequent HTTP write. |
 | `frontier_wait`, `frontier_wait_done` | A new sequence is waiting for sequence N−32 to complete both its upload and exact receipt. |
-| `http_dispatch`, `http` | Dispatch marks the call into the HTTP client. `admit` covers permits, pacing and OAuth; `headers` can also include pool selection, dialing and HTTP connection waits; `consume` includes response processing and body transfer. `proto` is the response protocol, or `-` if no response arrived. For a media GET, match `op=window_get` and `pub=seq:N`. |
+| `http_dispatch`, `http` | Match `request` within one peer's process. `dispatch_at` on the result also records the start if its dispatch event is absent. `admit` includes `lookahead_wait` (healthy read pacing), `permit_wait` (capacity and recovery turns), and `oauth_gate_wait` (shared admission, quota cooldown and token refresh). `rechecks` counts lost lookahead starts before dispatch. |
+| HTTP transport fields | `conn_after`, `sent_after` and `first_byte_after` are elapsed times from dispatch to connection acquisition, request written and first response byte. `reused` reports whether the connection was reused. `-` means a callback did not report that phase. `headers` covers dispatch through response headers; `consume` covers the rest of the response. `wall_gap` is logged when wall elapsed time differs from monotonic elapsed time by at least 500 ms. |
+| Media GET fields | `pub=seq:N` is the expected generation. `head` is the read's role at dispatch. `media` is the generation in the response's XDrive media type, or `-` if absent or unrecognized. A successful HTTP status can still return an older generation. |
 | `upload_done` | The publication write returned, including any confirmation after an ambiguous response. `ok` reports success. |
 | `discovered`, `listed`, `window_wait_id` | Initial server discovery, a revision visible in a session LIST, or a worker waiting to learn its slot's identity. A known-ID GET does not require a `listed` event. |
 | `window_stale`, `window_verified`, `window_head_gap` | First stale response for a sequence, completed and length-checked media, or a verified successor waiting on the ordered head. |
-| `read_rephase` | Inbound progress resumed after a pause; shows the observed sequence and the catch-up batch size. |
+| `read_pause`, `read_rephase` | Speculative reads parked or resumed; shows the latest observed sequence and queued jobs. `read_rephase` also reports the catch-up batch size. |
+| `output_wait` | Ordered bytes were ready when the local output queue was full. |
 | `first_output` | First bytes handed to the local ordered stream. For a streamed head this can precede `window_verified`; a buffered successor can finish its GET before output. Idle padding does not emit this event. |
 | `receipt_start`, `receipt_done`, `receipt_seen` | Ordered consumption allowed the ACK, its write returned, or the sender observed the exact tag in a listing. |
 
-Failed admissions use `admit_failed`. Successful setup and session-list HTTP
-attempts are logged individually only when they take at least a second. Timing
-events contain sizes and metadata, not application bytes, credentials or file IDs.
+Failed admissions use `admit_failed`. Successful setup and session-list results
+are logged when they take at least a second or cross a wall-clock gap. Timing
+events contain sizes and protocol tags, with no payloads, credentials or file IDs.
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **3,021** physical lines. Ranges are inclusive
+The formatted inventory counts **3,140** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 1197 |
+| `drive.go` | whole file | 1310 |
 | `client.go` | whole file | 440 |
 | `conn.go` | 7–8, 30, 58–64, 125–153, 155–161, 192–196, 198–233 | 87 |
 | `xdrive.go` | 4, 9, 12, 112–145, 153–159, 165–167, 169–172, 191–194, 203–230, 232–308, 310–328, 330–371, 377–384 | 229 |
@@ -167,5 +171,5 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 55 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 942 |
-| **Total** | | **3021** |
+| `raw.go` | whole file | 948 |
+| **Total** | | **3140** |
