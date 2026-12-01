@@ -33,8 +33,8 @@ reply supplies available file IDs among the first ten slots per direction, so th
 server can read slot zero and write to known downlink slots before the bank is
 complete. Later discovery replies can fill those slots even after uplink zero
 has been acknowledged. Session listings supply IDs, receipts and close state;
-media GETs for known IDs run independently of LIST. There is no separate
-announcement or readiness handshake.
+first media GETs and ordered-head retries can use known IDs without a listing
+of the publication. There is no separate announcement or readiness handshake.
 
 ## Publications, delivery and receipts
 
@@ -63,12 +63,16 @@ sequence on each 100 ms tick, independently of ordered delivery. Set
 `eagerWindowMs` to the estimated initial read offset: 800 ms makes the first
 eight sequences eligible together. The batch is bounded to 1–10 sequences.
 With the setting omitted, the server uses measured discovery elapsed time and
-the client starts with one sequence. Each sequence has one GET in flight at
-most. A failed or stale GET retries the same sequence. A stale response waits
-until the next 100 ms attempt interval. If three session LISTs show no advance
-and media reads make no progress, speculative work pauses; the ordered head can
-still retry. Progress rephases the read clock and allows another bounded
-catch-up batch. A permission refusal without a quota reason ends the read.
+the client starts with one sequence. Reads run at most ten positions beyond
+the last publication seen by LIST or verified by a media GET. Each sequence
+has at most one GET in flight and retries its own ID. If a speculative GET
+returns old media before receiving its generation, it waits until LIST shows
+the exact generation or it reaches the ordered head. The head retries stale
+responses at 100 ms intervals or as soon as a slower GET returns. If three
+session LISTs show no advance and media reads make no progress, the clock
+stops scheduling ahead of the next unseen sequence. Progress rephases the
+clock for a bounded catch-up batch. A permission refusal without a quota
+reason ends the read.
 
 The reader checks the expected generation and size in the media type, along
 with HTTP status and encoding. A prefix stays buffered until its slot reaches
@@ -133,8 +137,8 @@ Set `log.loglevel` to `debug` on both peers and filter for `xdrive timing`.
 Match `slot=` and the sequence in `pub=`; physical slot names repeat every
 100 publications. `at=` is UTC. Durations use a local monotonic clock. Before
 comparing peers, compare each peer's dispatch-to-result timestamps with its
-`headers + consume` durations. A wall-clock jump can make a short request look
-like a long one in the timestamps.
+`headers + consume` durations. A server pause or clock discontinuity can
+produce a large wall gap across several independent requests.
 
 | Stage | Interpretation |
 |---|---|
@@ -146,7 +150,7 @@ like a long one in the timestamps.
 | `upload_done` | The publication write returned, including any confirmation after an ambiguous response. `ok` reports success. |
 | `discovered`, `listed`, `window_wait_id` | Initial server discovery, a revision visible in a session LIST, or a worker waiting to learn its slot's identity. A known-ID GET does not require a `listed` event. |
 | `window_stale`, `window_verified`, `window_head_gap` | First stale response for a sequence, completed and length-checked media, or a verified successor waiting on the ordered head. |
-| `read_pause`, `read_rephase` | Speculative reads parked or resumed; shows the latest observed sequence and queued jobs. `read_rephase` also reports the catch-up batch size. |
+| `read_pause`, `read_rephase` | Scheduling ahead paused or resumed; shows the latest observed sequence and queued jobs. `read_rephase` also reports the catch-up batch size. |
 | `output_wait` | Ordered bytes were ready when the local output queue was full. |
 | `first_output` | First bytes handed to the local ordered stream. For a streamed head this can precede `window_verified`; a buffered successor can finish its GET before output. Idle padding does not emit this event. |
 | `receipt_start`, `receipt_done`, `receipt_seen` | Ordered consumption allowed the ACK, its write returned, or the sender observed the exact tag in a listing. |
@@ -157,7 +161,7 @@ events contain sizes and protocol tags, with no payloads, credentials or file ID
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **3,140** physical lines. Ranges are inclusive
+The formatted inventory counts **3,150** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
@@ -171,5 +175,5 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 55 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 948 |
-| **Total** | | **3140** |
+| `raw.go` | whole file | 958 |
+| **Total** | | **3150** |

@@ -69,6 +69,7 @@ func (c *Conn) failOn(err error) {
 
 type rawView struct {
 	files       driveFiles
+	next        chan struct{}   // Closed when poll publishes the next snapshot.
 	expired     map[string]bool // Exact IDs from the complete idle LIST.
 	ended, gone bool
 }
@@ -176,7 +177,7 @@ func newRawStream(ctx context.Context, store *driveStorage, ttl time.Duration, s
 		_, err := s.observeSlots(discovery, rawInitialSlots, time.Time{})
 		s.failOn(err)
 	}
-	s.view.Store(new(rawView))
+	s.view.Store(&rawView{next: make(chan struct{})})
 	s.limit.Store(rawMinFile)
 	c.reader, c.writer = s, s
 	go s.run()
@@ -241,7 +242,7 @@ func (s *rawStream) poll(endReads context.CancelFunc) (err error) {
 		if err != nil {
 			return err
 		}
-		v := &rawView{files: entries}
+		v := &rawView{files: entries, next: make(chan struct{})}
 		previous := s.view.Load()
 		if id := s.anchor(); id != "" {
 			f := v.files.at(key)
@@ -266,6 +267,7 @@ func (s *rawStream) poll(endReads context.CancelFunc) (err error) {
 			}
 		}
 		s.view.Store(v)
+		close(previous.next)
 		if v.gone || v.ended {
 			endReads()
 			s.inputStop.Close()
@@ -728,10 +730,13 @@ func (s *rawStream) scheduleReads(ctx context.Context, w *receiveWindow, jobs ch
 		paused := w.paused != nil
 		w.Unlock()
 		lastView = view
-		// Leave a direct read outstanding while LIST sees no new data.
-		if paused && seq > lastProgress+1 {
-			batch = 0
+		// Keep room for ready data instead of filling the window with reads of
+		// unpublished slots. During a pause leave only the direct read eligible.
+		last := progress + rawInitialSlots
+		if paused {
+			last = progress + 1
 		}
+		batch = int(max(0, min(int64(batch), last-seq+1)))
 		if stage != "" {
 			driveEvent(ctx, s.slot(s.local.peer(), seq).key, "seq:"+strconv.FormatInt(seq, 10), stage, " visible=", progress, " queued=", len(jobs), " batch=", batch)
 		}
@@ -834,11 +839,16 @@ func (s *rawStream) readWindowSlot(ctx context.Context, job *rawWindowJob, burst
 	target := filesURL + "/" + job.id + "?alt=media&supportsAllDrives=true"
 	for ctx.Err() == nil {
 		if !isClosedChan(job.head) {
+			view := s.view.Load()
 			job.Lock()
 			resume := job.paused
 			job.Unlock()
-			if resume != nil {
+			// Try a known ID without LIST. Once it returns old media, save the
+			// speculative budget for useful reads until this generation is seen.
+			description := view.files.at(job.key).Description
+			if (resume != nil || reportedStale && job.body == nil) && description != "data:"+number && description != "pad:"+number {
 				select {
+				case <-view.next:
 				case <-resume:
 				case <-job.head:
 				case <-ctx.Done():
