@@ -18,11 +18,13 @@ timing field below reports the actual response protocol.
 
 The client's first application write starts creation of **100 reusable files
 per direction**. Uplink slot zero carries the first 100 ms of application
-data, up to 512 KiB. While those bytes accumulate, the client starts creating
-the other 199 files with 100–1,000 bytes of random padding and a `read:` tag
-for the preceding lap. Four padding creates start first. After one succeeds,
+data, up to 512 KiB. The client reserves the other 199 file IDs in one batch,
+then creates those files with 100–1,000 bytes of random padding and a `read:`
+tag for the preceding lap. Four padding creates start first. After one succeeds,
 the client submits at most one more every 100 ms, with up to ten in flight.
-Closing an unused client connection creates no files.
+A setup create with an uncertain outcome can retry with the same ID and bytes.
+If Drive reports a conflict, XDrive verifies the exact file and metadata before
+using the ID. Closing an unused client connection creates no files.
 
 The server lists on a 500 ms clock for a tagged uplink slot zero. The same
 discovery response supplies the visible file IDs in both initial ten-slot
@@ -42,12 +44,19 @@ the first ten. There is no announcement, readiness timer or heartbeat.
 
 The client starts its 100 ms clock on first write; the server starts its clock
 at session acceptance, so its first reply uses the next tick. A tick with data
-and a free slot starts a multipart write that sets description, MIME type and
-media together. If the slot ID is missing, bytes collected by that tick are
-eligible as soon as the ID arrives; later bytes belong to a later tick. An
-idle tick publishes nothing. For example, 580 bytes at sequence
+and a free slot can start a write. Before scheduling sequence N, the writer
+requires the upload and exact receipt for N−32 to be complete, when N ≥ 32.
+If the slot ID is missing, the sealed publication waits for it. An idle tick
+publishes nothing. For example, 580 bytes at sequence
 101 use `application/x-xdrive-data-101-580`. The body has no XDrive header,
 CRC or FIN; the description contains no payload.
+
+Existing data files use resumable uploads for writes of at least 256 KiB. A
+metadata PATCH opens the session and a PUT sends the bytes. After an uncertain
+PUT, XDrive probes that same session before resending a suffix. If completion
+cannot be confirmed through the session, eligible ambiguous outcomes use
+exact-generation file readback. Smaller writes, the initial POST, and padded
+receipts use multipart writes.
 
 Both peers continuously GET the ten current inbound slots by ID. With the
 IDs known, the head can start immediately and the following files become
@@ -97,7 +106,9 @@ extra listings. `concurrency`, `flushIntervalMs`, `pollIntervalMs`,
 `maxPollIntervalMs` and `segmentBytes` do not override the Drive clocks or
 window. `sessionTtlSeconds` applies to admission and abandoned-session sweeps.
 
-Healthy requests start as soon as capacity and an OAuth token are available.
+While Drive is healthy, lookahead media GETs share a 125 ms start interval per
+Drive profile on each peer. The ordered head bypasses that interval. Other
+requests start as soon as capacity and an OAuth token are available.
 Window GETs and publications use separate permits on the same media connections;
 the ordered head retains reserved capacity. Drive quota responses pause requests
 for that profile, honor `Retry-After` and space starts during recovery. While
@@ -120,6 +131,7 @@ timestamp comparisons require aligned clocks.
 | Stage | Interpretation |
 |---|---|
 | `send_wait`, `scheduled` | `send_wait` identifies a held prior lap. `scheduled` reports the sealed bytes, segment limit and pending/unread counts; a missing ID or quota cooldown can hold the subsequent HTTP write. |
+| `frontier_wait`, `frontier_wait_done` | A new sequence is waiting for sequence N−32 to complete both its upload and exact receipt. |
 | `http`, `upload_done` | `admit` covers permits, pacing and OAuth; `headers` covers dispatch through response headers; `consume` includes response processing and body transfer. `proto` is the response protocol, or `-` if no response arrived. Look for `op=window_get pub=seq:N` (fields may appear in either order). `upload_done` includes any confirmation after an ambiguous write. |
 | `discovered`, `listed`, `window_wait_id` | Initial server discovery, a revision visible in a session LIST, or a worker waiting to learn its slot's identity. A known-ID GET does not require a `listed` event. |
 | `window_stale`, `window_verified`, `window_head_gap` | First stale response for a sequence, completed and length-checked media, or a verified successor waiting on the ordered head. |
@@ -132,12 +144,12 @@ events contain sizes and metadata, not application bytes, credentials or file ID
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **2,536** physical lines. Ranges are inclusive
+The formatted inventory counts **2,917** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 808 |
+| `drive.go` | whole file | 1156 |
 | `client.go` | whole file | 440 |
 | `conn.go` | 7–8, 30, 58–64, 125–153, 155–161, 192–196, 198–233 | 87 |
 | `xdrive.go` | 4, 9, 12, 112–145, 154–158, 164–166, 168–171, 190–192, 201–228, 230–306, 308–326, 328–369, 375–382 | 226 |
@@ -146,5 +158,5 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 55 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 849 |
-| **Total** | | **2536** |
+| `raw.go` | whole file | 882 |
+| **Total** | | **2917** |
