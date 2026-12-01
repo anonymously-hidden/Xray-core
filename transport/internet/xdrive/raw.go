@@ -24,19 +24,20 @@ import (
 )
 
 const (
-	rawProtocol     = "XDRVRAW3W"
-	rawSetupDone    = "xdriveSetupDone"
-	rawTick         = 100 * time.Millisecond
-	rawListInterval = 500 * time.Millisecond
-	rawSlots        = 100
-	rawWindowReads  = 10
-	rawReadStagger  = 150 * time.Millisecond
-	rawMinFile      = 512 << 10
-	rawMaxFile      = 2 << 20
-	rawReserve      = 4
-	rawMIME         = "application/x-xdrive-"
-	rawStallTimeout = time.Minute
-	rawIdleTTL      = time.Minute
+	rawProtocol      = "XDRVRAW3W"
+	rawSetupDone     = "xdriveSetupDone"
+	rawTick          = 100 * time.Millisecond
+	rawListInterval  = 500 * time.Millisecond
+	rawSlots         = 100
+	rawPublishWindow = 32
+	rawWindowReads   = 10
+	rawReadStagger   = 150 * time.Millisecond
+	rawMinFile       = 512 << 10
+	rawMaxFile       = 2 << 20
+	rawReserve       = 4
+	rawMIME          = "application/x-xdrive-"
+	rawStallTimeout  = time.Minute
+	rawIdleTTL       = time.Minute
 )
 
 var (
@@ -347,7 +348,7 @@ func padding() []byte {
 
 // All media changes use the same multipart mutation. A negative receipt creates
 // padding; the only other create is the client's first data publication.
-func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string, data []byte) error {
+func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string, data []byte, reservedID string) error {
 	label := dataTag(seq)
 	f := driveFile{Description: label}
 	var gone func() bool
@@ -357,6 +358,7 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 	switch op {
 	case "setup":
 		label = f.Description
+		f.ID = reservedID
 	case "receipt":
 		gone = s.gone
 	}
@@ -387,6 +389,10 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 }
 
 func (s *rawStream) prepare(parent context.Context) error {
+	ids, err := s.store.reserveSetupIDs(parent, len(s.rawBank)-1)
+	if err != nil {
+		return err
+	}
 	g, ctx := errgroup.WithContext(parent)
 	g.SetLimit(10)
 	warm := make(chan struct{})
@@ -400,8 +406,10 @@ func (s *rawStream) prepare(parent context.Context) error {
 		if n > 4 && (waitContext(ctx, warm) != nil || sleepContext(ctx, rawTick) != nil) {
 			break
 		}
+		id := ids[0]
+		ids = ids[1:] // Only slots created by prepare consume IDs from this batch.
 		g.Go(func() error {
-			err := s.put(ctx, &s.rawBank[n], int64(n/2-rawSlots), "setup", nil)
+			err := s.put(ctx, &s.rawBank[n], int64(n/2-rawSlots), "setup", nil, id)
 			if err == nil {
 				warmed()
 			}
@@ -476,6 +484,28 @@ func (s *rawStream) await(ctx context.Context, ch <-chan struct{}, since time.Ti
 	return ctx.Err()
 }
 
+func (s *rawStream) awaitPublishFrontier(ctx context.Context, seq int64, ready time.Time) error {
+	if seq < rawPublishWindow {
+		return nil
+	}
+	// The single writer has not reused this slot: the frontier is inside the ring.
+	// done requires this exact upload to return and its own receipt to be seen.
+	priorSeq := seq - rawPublishWindow
+	prior := s.slot(s.local, priorSeq).publication.Load()
+	if prior == nil || prior.seq != priorSeq {
+		return errors.New("Drive publication frontier lost sequence ", priorSeq)
+	}
+	if isClosedChan(prior.done) {
+		return nil
+	}
+	key, label := s.slot(s.local, seq).key, dataTag(seq)
+	started := time.Now()
+	driveEvent(ctx, key, label, "frontier_wait", " prior_seq=", priorSeq, " ready_wait=", started.Sub(ready))
+	err := s.await(ctx, prior.done, ready)
+	driveEvent(ctx, key, label, "frontier_wait_done", " prior_seq=", priorSeq, " elapsed=", time.Since(started), " ok=", err == nil)
+	return err
+}
+
 func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 	ready := time.Now()
 	g, ctx := errgroup.WithContext(s.ctx)
@@ -515,6 +545,9 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		if len(buf) == 0 {
 			continue
 		}
+		if err := s.awaitPublishFrontier(ctx, seq, ready); err != nil {
+			return err
+		}
 		slot := s.slot(s.local, seq)
 		prior := slot.publication.Load()
 		if prior != nil && !isClosedChan(prior.done) {
@@ -542,7 +575,7 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 					return err
 				}
 			}
-			err := s.put(ctx, slot, p.seq, "upload", data)
+			err := s.put(ctx, slot, p.seq, "upload", data, "")
 			driveEvent(ctx, slot.key, label, "upload_done", " elapsed=", time.Since(p.at), " ok=", err == nil)
 			if err != nil {
 				return err
@@ -671,7 +704,7 @@ func (s *rawStream) readWindow(ctx context.Context) {
 			label := dataTag(seq)
 			started := time.Now()
 			driveEvent(s.ctx, job.key, label, "receipt_start")
-			err := s.put(s.ctx, job.rawSlot, seq, "receipt", nil)
+			err := s.put(s.ctx, job.rawSlot, seq, "receipt", nil, "")
 			driveEvent(s.ctx, job.key, label, "receipt_done", " elapsed=", time.Since(started), " ok=", err == nil)
 			s.failOn(err)
 			return err
