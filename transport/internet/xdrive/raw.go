@@ -84,7 +84,6 @@ type rawSlot struct {
 // A slot becomes reusable only when the upload returned and LIST saw its exact receipt.
 type publication struct {
 	seq       int64
-	label     string
 	at        time.Time
 	ack, done chan struct{}
 }
@@ -354,9 +353,6 @@ func (s *rawStream) put(ctx context.Context, slot *rawSlot, seq int64, op string
 	var gone func() bool
 	if op != "upload" {
 		f.Description, data = receipt(seq), padding()
-	} else if len(data) == 0 {
-		label = padTag(seq)
-		f.Description, data = label, padding()
 	}
 	switch op {
 	case "setup":
@@ -460,7 +456,7 @@ func (s *rawStream) observeSlots(files driveFiles, width int, start time.Time) (
 		if !start.IsZero() && p != nil && !isClosedChan(p.ack) && f.Description == receipt(p.seq) {
 			delay := listed.Sub(p.at)
 			lag = max(lag, delay)
-			driveEvent(s.ctx, slot.key, p.label, "receipt_seen", " since_schedule=", delay, " snapshot_age=", time.Since(listed))
+			driveEvent(s.ctx, slot.key, dataTag(p.seq), "receipt_seen", " since_schedule=", delay, " snapshot_age=", time.Since(listed))
 			close(p.ack)
 		}
 	}
@@ -491,29 +487,26 @@ func (s *rawStream) await(ctx context.Context, ch <-chan struct{}, since time.Ti
 	return ctx.Err()
 }
 
-func (s *rawStream) awaitPublishFrontier(ctx context.Context, seq int64, ready time.Time, idle bool) (bool, error) {
+func (s *rawStream) awaitPublishFrontier(ctx context.Context, seq int64, ready time.Time) error {
 	if seq < rawPublishWindow {
-		return true, nil
+		return nil
 	}
 	// The single writer has not reused this slot: the frontier is inside the ring.
 	// done requires this exact upload to return and its own receipt to be seen.
 	priorSeq := seq - rawPublishWindow
 	prior := s.slot(s.local, priorSeq).publication.Load()
 	if prior == nil || prior.seq != priorSeq {
-		return false, errors.New("Drive publication frontier lost sequence ", priorSeq)
+		return errors.New("Drive publication frontier lost sequence ", priorSeq)
 	}
 	if isClosedChan(prior.done) {
-		return true, nil
-	}
-	if idle {
-		return false, nil
+		return nil
 	}
 	key, label := s.slot(s.local, seq).key, dataTag(seq)
 	started := time.Now()
 	driveEvent(ctx, key, label, "frontier_wait", " prior_seq=", priorSeq, " ready_wait=", started.Sub(ready))
 	err := s.await(ctx, prior.done, ready)
 	driveEvent(ctx, key, label, "frontier_wait_done", " prior_seq=", priorSeq, " elapsed=", time.Since(started), " ok=", err == nil)
-	return err == nil, err
+	return err
 }
 
 func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
@@ -552,32 +545,20 @@ func (s *rawStream) write(buf []byte, tick <-chan time.Time) (err error) {
 		if s.view.Load().gone {
 			return io.ErrClosedPipe
 		}
-		slot := s.slot(s.local, seq)
-		idle := len(buf) == 0
-		if idle {
-			// Padding does not wait for setup, credit, or a closing writer.
-			if stop == nil || isClosedChan(stop) || slot.known() == "" {
-				continue
-			}
-			ready = time.Now()
-		}
-		available, err := s.awaitPublishFrontier(ctx, seq, ready, idle)
-		if err != nil {
-			return err
-		}
-		if !available {
+		if len(buf) == 0 {
 			continue
 		}
+		if err := s.awaitPublishFrontier(ctx, seq, ready); err != nil {
+			return err
+		}
 		// The frontier already retired any previous lap of this slot.
+		slot := s.slot(s.local, seq)
 		limit := int(s.limit.Load())
 		n := min(len(buf), limit)
 		data := buf[:n:n] // Future appends start after this immutable publication.
 		buf = buf[n:]
 		label := dataTag(seq)
-		if idle {
-			label = padTag(seq)
-		}
-		p := &publication{seq: seq, label: label, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
+		p := &publication{seq: seq, at: time.Now(), ack: make(chan struct{}), done: make(chan struct{})}
 		slot.publication.Store(p)
 		driveEvent(ctx, slot.key, label, "scheduled", " bytes=", len(data), " ready_wait=", p.at.Sub(ready), " backlog_bytes=", len(buf), " pending=", s.pending.Add(1)-1, " segment_limit=", limit)
 		g.Go(func() error {

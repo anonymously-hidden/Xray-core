@@ -1,7 +1,8 @@
 # XDrive
 
 XDrive carries an ordered byte stream in each direction. Google Drive peers
-must share a private folder and use matching `XDRVRAW4` builds.
+must share a private folder and use `XDRVRAW4` builds. Update both peers to
+eliminate idle publications in both directions.
 Local, URL-template and S3 backends use a write-ahead log.
 
 Drive HTTPS requests follow `tlsSettings.alpn`. With an explicit list, the
@@ -40,16 +41,15 @@ announcement or readiness handshake.
 | Description | Media | Meaning |
 |---|---|---|
 | `data:N` | Exact application bytes | Publication `N`, in slot `N mod 100`. |
-| `pad:N` | 100–1,000 random bytes | Idle publication `N`; acknowledge it without passing bytes to the application. |
+| `pad:N` | 100–1,000 random bytes | Legacy idle publication from `.126`; acknowledge it without passing bytes to the application. |
 | `read:N` | Fresh random padding | This generation has been consumed; never deliver the padding. |
 
 The client starts its 100 ms clock on first write; the server starts at session
-acceptance. A tick publishes data or, if there is none, padding. Before sequence N
-starts, the upload and exact receipt for N−32 must be complete when N ≥ 32.
-An idle tick is skipped while its slot ID or publication credit is unavailable.
-For example, 580 bytes at sequence
-101 use `application/x-xdrive-data-101-580`. The body has no XDrive header,
-CRC or FIN; the description contains no payload.
+acceptance. A tick publishes buffered data. An empty tick leaves the sequence
+unchanged. Before sequence N starts, the upload and exact receipt for N−32 must
+be complete when N ≥ 32. For example, 580 bytes at sequence 101 use
+`application/x-xdrive-data-101-580`. The body has no XDrive header, CRC or FIN;
+the description contains no payload.
 
 Existing data files use resumable uploads for writes of at least 256 KiB. A
 metadata PATCH opens the session and a PUT sends the bytes. After an uncertain
@@ -119,21 +119,21 @@ LIST), publications, and metadata writes (including ACKs) each queue one turn
 at the shared gate. A slow response holds its HTTP permit but releases its turn
 at dispatch, so a backlog of writes cannot take all the upcoming starts. A failed
 dial can retry a write; a lost write response still requires confirmation.
-An established idle session still publishes padding, GETs and receipts, so
-account traffic depends on active sessions, GET duration and
-Drive's [per-method quotas](https://developers.google.com/workspace/drive/api/guides/quotas).
-At ten publications per second in both directions, one session would use
-360,000 quota units per minute for those three operations alone, before LISTs
-or retries. That exceeds the documented 325,000-unit per-user/project limit
-when both peers use the same quota bucket; quota recovery can limit the actual
-cadence.
+An idle session still checks for the next publication with GET and LIST.
+Traffic depends on active sessions, GET duration and Drive's
+[per-method quotas](https://developers.google.com/workspace/drive/api/guides/quotas).
+Ten data publications per second in both directions would use 360,000 quota
+units per minute for uploads, media GETs and receipts, before LISTs or retries.
+A shared user/project quota can limit sustained throughput.
 
 ## Reading the timing logs
 
 Set `log.loglevel` to `debug` on both peers and filter for `xdrive timing`.
 Match `slot=` and the sequence in `pub=`; physical slot names repeat every
-100 publications. `at=` is UTC. Durations use a local monotonic clock; cross-peer
-timestamp comparisons require aligned clocks.
+100 publications. `at=` is UTC. Durations use a local monotonic clock. Before
+comparing peers, compare each peer's dispatch-to-result timestamps with its
+`headers + consume` durations. A wall-clock jump can make a short request look
+like a long one in the timestamps.
 
 | Stage | Interpretation |
 |---|---|
@@ -153,7 +153,7 @@ events contain sizes and metadata, not application bytes, credentials or file ID
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **3,040** physical lines. Ranges are inclusive
+The formatted inventory counts **3,021** physical lines. Ranges are inclusive
 and relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
@@ -167,5 +167,5 @@ and relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 55 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 961 |
-| **Total** | | **3040** |
+| `raw.go` | whole file | 942 |
+| **Total** | | **3021** |
