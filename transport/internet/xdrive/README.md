@@ -33,11 +33,13 @@ are encrypted transport payload, just like the bytes stored in media.
    and two watermarks (one per direction). Each peer creates its files on first
    use. Sequence `n` lives in `slots[n % depth]`, so established sessions can read
    files directly by ID. A peer-supplied existing file must match the expected
-   session name, parent and regular-file type on first use.
+   session name, parent and regular-file type on first use. The announcement
+   can include the first payload when the entire JSON fits within 18 KiB before
+   the outer Base64 encoding.
 2. **Write.** Gather short writes briefly. Small frames go entirely in the
    description. Larger ones use one multipart publication for the description
    and binary body; they cannot be updated independently by the sender. Frames
-   through 1 MiB carry their first 14 KiB in the description. Media blocks carry
+   through 1 MiB carry up to 18 KiB in the description. Media blocks carry
    the sequence number so a resumed read cannot splice bytes from an old lap.
 3. **Read ahead, deliver in order.** Look up successive descriptions independently.
    A complete inline slot counts as evidence immediately, even across a hole.
