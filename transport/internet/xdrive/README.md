@@ -9,12 +9,12 @@ and its clients.
 
 | Drive request | What comes back | What XDrive uses it for |
 |---|---|---|
-| `GET /drive/v3/files/{id}?fields=description` | A JSON string field, **without downloading the file** | Frame header and up to 14 KiB of early payload. A small frame needs no media request. |
+| `GET /drive/v3/files/{id}?fields=description` | A JSON string field, **without downloading the file** | Frame header and up to 18 KiB of payload. A fully inline frame needs no media request. |
 | `GET /drive/v3/files?fields=nextPageToken,files(id,description)` | The selected metadata for every matching file on the page | Discover a session and, when it fits, receive its first bytes in the listing itself. |
 | `GET /drive/v3/files/{id}?alt=media` | Binary file content, optionally a byte range | Stream the remainder of a large frame. |
 
 Google calls `description` a “short description” and does not specify a numeric
-maximum in its v3 File reference. **14 KiB is XDrive’s own raw-payload limit**,
+maximum in its v3 File reference. **18 KiB is XDrive’s full-inline raw-payload limit**,
 before the header and Base64 encoding. A Drive custom `property` is different:
 Google limits the key and value **combined** to 124 UTF-8 bytes. Public properties
 are visible across apps with file access; `appProperties` are private to the app.
@@ -121,7 +121,7 @@ relative to `transport/internet/xdrive` unless marked `infra/`.
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
 | `drive.go` | whole file | 839 |
-| `slots.go` | whole file | 678 |
+| `slots.go` | whole file | 679 |
 | `client.go` | whole file | 447 |
 | `conn.go` | 8, 31, 60–65, 67–73, 134–154, 156–168 | 49 |
 | `xdrive.go` | 4, 7, 11, 14, 114–175, 184–188, 194–197, 217–218, 250–302, 304–325, 327–345, 347–388 | 213 |
@@ -130,4 +130,4 @@ relative to `transport/internet/xdrive` unless marked `infra/`.
 | `storage_lease.go` | whole file | 61 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| **Total** | | **2368** |
+| **Total** | | **2369** |

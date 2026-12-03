@@ -24,7 +24,8 @@ import (
 const (
 	slotMagic        = "XDRVSL04"
 	slotHeaderLen    = len(slotMagic) + 13
-	slotInlineLimit  = 14 << 10
+	slotInlineLimit  = 18 << 10
+	slotPrefixLimit  = 14 << 10
 	slotInline       = 1
 	slotEnd          = 3
 	slotErr          = 4
@@ -72,7 +73,7 @@ func decodeSlot(description string) (slotFrame, bool) {
 	f := slotFrame{seq: int64(binary.BigEndian.Uint64(b[8:])), mode: b[16], size: int(binary.BigEndian.Uint32(b[17:])), data: b[slotHeaderLen:]}
 	n := len(f.data)
 	inline := f.mode == slotInline && n > 0 && n == f.size
-	stream := f.mode == slotStream && n < f.size
+	stream := f.mode == slotStream && n <= slotPrefixLimit && n < f.size
 	terminal := (f.mode == slotEnd || f.mode == slotErr) && n == 0 && f.size == 0
 	return f, f.seq >= 0 && uint(f.size) <= maxSegmentBytes && n <= slotInlineLimit && (inline || stream || terminal)
 }
@@ -97,7 +98,7 @@ var slotIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 // The session owns unchecked exclusively until admission succeeds.
 func decodeRing(b []byte, session string, unchecked *sync.Map) *ring {
 	var r ring
-	if json.Unmarshal(b, &r) != nil || !r.Lazy || len(r.First) > slotInlineLimit {
+	if json.Unmarshal(b, &r) != nil || !r.Lazy || len(r.First) > slotPrefixLimit {
 		return nil
 	}
 	bind := func(id, name string) bool {
@@ -133,7 +134,7 @@ func (w *slotWriter) writeFrame(ctx context.Context, f slotFrame) error {
 	case f.size > slotProgressiveMax:
 		body, f.data = f.data, nil
 	case f.size > slotInlineLimit:
-		body, f.data = f.data[slotInlineLimit:], f.data[:slotInlineLimit]
+		body, f.data = f.data[slotPrefixLimit:], f.data[:slotPrefixLimit]
 	}
 	name := ""
 	if f.seq < depth {
