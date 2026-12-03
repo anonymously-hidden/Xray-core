@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -25,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/xdrive"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -58,6 +60,7 @@ type Handler struct {
 	tag             string
 	senderSettings  *proxyman.SenderConfig
 	streamSettings  *internet.MemoryStreamConfig
+	xdriveMultiplex *xdrive.MultiplexClient
 	proxyConfig     proto.Message
 	proxy           proxy.Outbound
 	mux             *mux.ClientManager
@@ -76,6 +79,7 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 		uplinkCounter:   uplinkCounter,
 		downlinkCounter: downlinkCounter,
 	}
+	xdriveMultiplex := false
 
 	if config.SenderSettings != nil {
 		senderSettings, err := config.SenderSettings.GetInstance()
@@ -90,6 +94,10 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 				return nil, errors.New("failed to parse stream settings").Base(err)
 			}
 			h.streamSettings = mss
+			xdriveMultiplex = mss.ProtocolName == "xdrive" && xdrive.MultiplexEnabled(mss.ProtocolSettings)
+			if xdriveMultiplex && s.MultiplexSettings.GetEnabled() {
+				return nil, errors.New("xdrive multiplex requires outbound mux to be disabled")
+			}
 		default:
 			return nil, errors.New("settings is not SenderConfig")
 		}
@@ -98,6 +106,21 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 	proxyConfig, err := config.ProxySettings.GetInstance()
 	if err != nil {
 		return nil, err
+	}
+	if xdriveMultiplex {
+		settings, ok := proxyConfig.(interface {
+			GetVnext() *protocol.ServerEndpoint
+		})
+		if !ok || settings.GetVnext().GetUser() == nil {
+			return nil, errors.New("xdrive multiplex outbound requires a VLESS user")
+		}
+		user, err := settings.GetVnext().GetUser().ToMemoryUser()
+		if err != nil {
+			return nil, err
+		}
+		if err := xdrive.ValidateMultiplexUser(user, true); err != nil {
+			return nil, err
+		}
 	}
 	h.proxyConfig = proxyConfig
 
@@ -174,6 +197,9 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 	}
 
 	h.proxy = proxyHandler
+	if xdriveMultiplex {
+		h.xdriveMultiplex = xdrive.NewMultiplexClient()
+	}
 	return h, nil
 }
 
@@ -186,6 +212,14 @@ func (h *Handler) Tag() string {
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
+	if h.xdriveMultiplex != nil && !xdrive.MultiplexAllowsTarget(ob.Target) {
+		err := errors.New("xdrive multiplex accepts only ordinary VLESS TCP")
+		session.SubmitOutboundErrorToOriginator(ctx, err)
+		errors.LogInfo(ctx, err.Error())
+		common.Interrupt(link.Writer)
+		common.Interrupt(link.Reader)
+		return
+	}
 	content := session.ContentFromContext(ctx)
 	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() && (content == nil || !content.SkipDNSResolve) {
 		strategy := h.senderSettings.TargetStrategy
@@ -280,7 +314,13 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		h.SetOutboundGateway(ctx, ob)
 	}
 
-	conn, err := internet.Dial(ctx, dest, h.streamSettings)
+	var conn stat.Connection
+	var err error
+	if h.xdriveMultiplex != nil {
+		conn, err = h.xdriveMultiplex.Dial(ctx, dest, h.streamSettings)
+	} else {
+		conn, err = internet.Dial(ctx, dest, h.streamSettings)
+	}
 	conn = h.getStatCouterConnection(conn)
 	return conn, err
 }
@@ -339,6 +379,9 @@ func (h *Handler) Start() error {
 func (h *Handler) Close() error {
 	common.Close(h.mux)
 	common.Close(h.proxy)
+	if h.xdriveMultiplex != nil {
+		return h.xdriveMultiplex.Close()
+	}
 	return nil
 }
 

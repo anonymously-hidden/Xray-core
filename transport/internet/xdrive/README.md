@@ -5,6 +5,34 @@ uses a ring of files; local, URL-template and S3 storage use a write-ahead log.
 Use matching releases on the two peers and a private Drive folder for the listener
 and its clients.
 
+## Experimental XDriveMultiplex
+
+Set `"multiplex": true` inside `xdriveSettings` on both peers. Enable VLESS
+Encryption and omit the outbound `mux` setting. This mode carries ordinary
+VLESS TCP. The experimental outbound does not start the VLESS mux or XUDP
+managers. The experimental inbound dispatches directly to ordinary TCP routing;
+it rejects UDP and `v1.mux.cool` without starting a VLESS mux server. Reverse
+and Vision accounts are rejected on this route, including users added through
+the inbound API. Leaving `multiplex` unset keeps the original behavior.
+
+By default each client outbound owns one carrier. For a known bulk route, configure a
+second XDrive outbound with `multiplex` enabled and route that traffic to it.
+The two carriers deliver independently of each other. The same server inbound can
+accept both. The router needs a known selector such as a destination port or
+an inbound tag. XDrive cannot classify requests inside an encrypted HTTP/2
+connection. Keep experimental and legacy listeners in different storage folders.
+
+For mixed interactive and bulk traffic on one outbound, set `"multiplexSplit": "warm"`
+on the client. XDriveMultiplex uses SMUX v1, so update both experimental peers together.
+All split modes admit initial connections to carrier one. When a live TCP
+stream transfers at least 128 KiB within a four-second observation window,
+the client can send later connections to the less busy carrier. The `warm`
+mode prepares the second carrier once the client notices bulk. `lazy` waits for
+another open after observing bulk, and `eager` starts preparing the second carrier
+alongside the first outbound stream. An open TCP
+stream stays on its original carrier. Two staggered downloads can make both
+carriers busy, and a request on a reused browser connection stays with it.
+
 ## What can Google Drive metadata do?
 
 | Drive request | What comes back | What XDrive uses it for |

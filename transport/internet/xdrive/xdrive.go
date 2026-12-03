@@ -176,10 +176,11 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 }
 
 type Listener struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	storage *storageOwner
-	addConn internet.ConnHandler
+	multiplex bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	storage   *storageOwner
+	addConn   internet.ConnHandler
 	params
 
 	handled       map[string]time.Time
@@ -221,6 +222,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 
 	listenerCtx, cancel := context.WithCancel(context.Background())
 	listener := &Listener{
+		multiplex:     config.GetMultiplex(),
 		ctx:           listenerCtx,
 		cancel:        cancel,
 		storage:       storage,
@@ -294,7 +296,11 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 			if drive != nil && drive.space == "appDataFolder" && listed.driveID != "" {
 				a.accepted = &acceptedAnnouncement{id: listed.driveID}
 			}
-			l.addConn(conn)
+			if l.multiplex {
+				l.loopWG.Go(func() { l.acceptMultiplex(conn) })
+			} else {
+				l.addConn(conn)
+			}
 		}
 		l.announcements[listed.Name] = a
 		if handled {

@@ -1001,6 +1001,8 @@ type XDriveConfig struct {
 	Template          json.RawMessage `json:"template"`
 	S3                *XDriveS3Config `json:"s3"`
 	Xmux              XmuxConfig      `json:"xmux"`
+	Multiplex         bool            `json:"multiplex"`
+	MultiplexSplit    string          `json:"multiplexSplit"`
 
 	// set by StreamConfig when "alpn" is ["h3"]
 	h3 bool
@@ -1015,6 +1017,15 @@ type XDriveS3Config struct {
 
 // Build implements Buildable.
 func (c *XDriveConfig) Build() (proto.Message, error) {
+	switch c.MultiplexSplit {
+	case "":
+	case "lazy", "warm", "eager":
+		if !c.Multiplex {
+			return nil, errors.New(`xdrive "multiplexSplit" requires "multiplex": true`)
+		}
+	default:
+		return nil, errors.New(`xdrive "multiplexSplit" must be "lazy", "warm", or "eager"`)
+	}
 	switch c.Service {
 	case "local":
 	case "Google Drive":
@@ -1064,6 +1075,8 @@ func (c *XDriveConfig) Build() (proto.Message, error) {
 		EagerWindowMs:     c.EagerWindowMs,
 		HoleTimeoutMs:     c.HoleTimeoutMs,
 		Template:          string(c.Template),
+		Multiplex:         c.Multiplex,
+		MultiplexSplit:    c.MultiplexSplit,
 		Xmux: &splithttp.XmuxConfig{
 			MaxConcurrency:   newRangeConfig(c.Xmux.MaxConcurrency),
 			MaxConnections:   newRangeConfig(c.Xmux.MaxConnections),
