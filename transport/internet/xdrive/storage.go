@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -17,10 +18,10 @@ import (
 var errNotFound = errors.New("object not found")
 
 type Entry struct {
-	Name   string
-	Inline []byte
-	anchor *driveFile
-	bank   driveFiles // Drive discovery snapshot, shared by the anchors in one response.
+	Name                      string
+	Inline                    []byte
+	created                   time.Time // optional backend-supplied creation time on the local clock
+	driveID, driveDescription string    // from the same scoped announcement listing
 }
 
 // Config.Secrets for clients need only create/update/read/list permissions;
@@ -49,11 +50,11 @@ func newStorage(streamSettings *internet.MemoryStreamConfig, config *Config) (*s
 		sharedMu.Lock()
 		defer sharedMu.Unlock()
 		if cached := shared[key]; cached != nil {
-			cached.roots++
+			cached.sessions[""]++
 			return cached, nil
 		}
 	}
-	owner := &storageOwner{key: key, roots: 1, sessions: make(map[string]sessionLease)}
+	owner := &storageOwner{key: key, sessions: map[string]int{"": 1}}
 	var err error
 	switch config.Service {
 	case "google-drive", "Google Drive":

@@ -1,187 +1,133 @@
-# XDrive
+# XDRIVE
 
-XDrive carries an ordered byte stream in each direction. Google Drive peers
-must share a private folder and use `XDRVRAW4` builds. Update both peers to
-eliminate idle publications in both directions.
-Local, URL-template and S3 backends use a write-ahead log.
+XDrive carries one ordered byte stream in each direction. The Google Drive backend
+uses a ring of files; local, URL-template and S3 storage use a write-ahead log.
+Use matching releases on the two peers and a private Drive folder for the listener
+and its clients.
 
-Drive HTTPS requests follow `tlsSettings.alpn`. With an explicit list, the
-TLS client offers those protocols in order, including with a browser fingerprint.
-`["h3"]` uses QUIC; mixed lists use TCP. On TCP, a server without ALPN can
-receive HTTP/1.1 only if the list permits it or ALPN was omitted. Omitting
-the setting keeps the TLS or fingerprint defaults. With ECH, the configured
-offer is in the encrypted inner ClientHello. The config loader can still warn
-that a browser fingerprint may add H2 to an H1-only offer; the XDrive `proto`
-timing field below reports the actual response protocol.
+## What can Google Drive metadata do?
 
-## Google Drive sessions
-
-The client's first application write starts a session with **two banks of 100
-reusable files**, one bank per direction. A slot keeps its Drive file ID as its
-sequence changes. Uplink slot zero doubles as the discovery anchor and carries
-the first 100 ms of application data, up to 512 KiB. The client reserves the
-other 199 IDs in one batch and creates those files with 100–1,000 bytes of
-random padding and a `read:` tag for the preceding lap. Four padding creates
-start first. After one succeeds, the client submits at most one more every
-100 ms, with up to ten in flight.
-A setup create with an uncertain outcome can retry with the same ID and bytes.
-If Drive reports a conflict, XDrive verifies the exact file and metadata before
-using the ID. Closing an unused client connection creates no files.
-
-The server discovers tagged uplink anchors on a 100 ms LIST clock. The same
-reply supplies available file IDs among the first ten slots per direction, so the
-server can read slot zero and write to known downlink slots before the bank is
-complete. Later discovery replies can fill those slots even after uplink zero
-has been acknowledged. Session listings supply IDs, receipts and close state;
-first media GETs and ordered-head retries can use known IDs without a listing
-of the publication. There is no separate announcement or readiness handshake.
-
-## Publications, delivery and receipts
-
-| Description | Media | Meaning |
+| Drive request | What comes back | What XDrive uses it for |
 |---|---|---|
-| `data:N` | Exact application bytes | Publication `N`, in slot `N mod 100`. |
-| `pad:N` | 100–1,000 random bytes | Legacy idle publication from `.126`; acknowledge it without passing bytes to the application. |
-| `read:N` | Fresh random padding | This generation has been consumed; never deliver the padding. |
+| `GET /drive/v3/files/{id}?fields=description` | A JSON string field, **without downloading the file** | Frame header and up to 14 KiB of early payload. A small frame needs no media request. |
+| `GET /drive/v3/files?fields=nextPageToken,files(id,description)` | The selected metadata for every matching file on the page | Discover a session and, when it fits, receive its first bytes in the listing itself. |
+| `GET /drive/v3/files/{id}?alt=media` | Binary file content, optionally a byte range | Stream the remainder of a large frame. |
 
-The client starts its 100 ms clock on first write; the server starts at session
-acceptance. A tick publishes buffered data. An empty tick leaves the sequence
-unchanged. Before sequence N starts, the upload and exact receipt for N−32 must
-be complete when N ≥ 32. For example, 580 bytes at sequence 101 use
-`application/x-xdrive-data-101-580`. The body has no XDrive header, CRC or FIN;
-the description contains no payload.
+Google calls `description` a “short description” and does not specify a numeric
+maximum in its v3 File reference. **14 KiB is XDrive’s own raw-payload limit**,
+before the header and Base64 encoding. A Drive custom `property` is different:
+Google limits the key and value **combined** to 124 UTF-8 bytes. Public properties
+are visible across apps with file access; `appProperties` are private to the app.
+Descriptions can be read with metadata-only permissions. The bytes stored there
+are encrypted transport payload, just like the bytes stored in media.
 
-Existing data files use resumable uploads for writes of at least 512 KiB. A
-metadata PATCH opens the session and a PUT sends the bytes. After an uncertain
-PUT, XDrive probes that same session before resending a suffix. If completion
-cannot be confirmed through the session, eligible ambiguous outcomes use file
-readback to check the generation and media metadata. Smaller writes, the initial
-POST, and padded receipts use multipart writes.
+[File fields](https://developers.google.com/workspace/drive/api/reference/rest/v3/files) ·
+[Field selection](https://developers.google.com/workspace/drive/api/guides/fields-parameter) ·
+[Custom property limits](https://developers.google.com/workspace/drive/api/guides/properties) ·
+[Multipart uploads](https://developers.google.com/workspace/drive/api/guides/manage-uploads) ·
+[Range downloads](https://developers.google.com/workspace/drive/api/guides/manage-downloads)
 
-The receiver starts the initial batch together, then schedules the next
-sequence on each 100 ms tick, independently of ordered delivery. Set
-`eagerWindowMs` to the estimated initial read offset: 800 ms makes the first
-eight sequences eligible together. The batch is bounded to 1–10 sequences.
-With the setting omitted, the server uses measured discovery elapsed time and
-the client starts with one sequence. Reads run at most ten positions beyond
-the last publication seen by LIST or verified by a media GET. Each sequence
-has at most one GET in flight and retries its own ID. If a speculative GET
-returns old media before receiving its generation, it waits until LIST shows
-the exact generation or it reaches the ordered head. The head retries stale
-responses at 100 ms intervals or as soon as a slower GET returns. If three
-session LISTs show no advance and media reads make no progress, the clock
-stops scheduling ahead of the next unseen sequence. Progress rephases the
-clock and can catch up by up to ten positions when LIST already sees a backlog,
-even with a smaller initial offset. A fresh LIST with ten consecutive unscheduled
-generations also triggers a catch-up batch, even if the reader is still active.
-The 100 ms clock restarts from that batch. A permission refusal without a quota
-reason ends the read.
+## Transport model
 
-The reader checks the expected generation and size in the media type, along
-with HTTP status and encoding. A prefix stays buffered until its slot reaches
-the ordered head. Promotion delivers any available prefix immediately, even
-if the GET is still waiting for more bytes. An interrupted GET restarts the
-full media read by ID and verifies the buffered prefix before extending it.
-A changed prefix or conflicting size fails the connection. A response without
-`Content-Length` must end at the tagged size before delivery. Later slots remain
-buffered until their turn. At most 32 positions can be scheduled, including the
-ordered head, and each publication is limited to 2 MiB.
+1. **Open.** The client reserves Drive file IDs and announces two lists of slots
+   and two watermarks (one per direction). Each peer creates its files on first
+   use. Sequence `n` lives in `slots[n % depth]`, so established sessions can read
+   files directly by ID. A peer-supplied existing file must match the expected
+   session name, parent and regular-file type on first use.
+2. **Write.** Gather short writes briefly. Small frames go entirely in the
+   description. Larger ones use one multipart publication for the description
+   and binary body; they cannot be updated independently by the sender. Frames
+   through 1 MiB carry their first 14 KiB in the description. Media blocks carry
+   the sequence number so a resumed read cannot splice bytes from an old lap.
+3. **Read ahead, deliver in order.** Look up successive descriptions independently.
+   A complete inline slot counts as evidence immediately, even across a hole.
+   A discovered media frame can start whenever there is room in the look-ahead
+   budget (4 MiB per media connection). No worker waits for the preceding
+   description to reserve bytes; the head has its own allowance. Only ordered
+   delivery advances credit. Large bodies use parallel ranges; check their
+   sequence, range, length and exact EOF.
+4. **Bound the queue.** The reader reports the last delivered sequence and the
+   rate at which it delivered ordered bytes. The sender uses that rate for both
+   frame size (256 KiB–4 MiB) and the outstanding-media window. It cannot reuse
+   a position until its previous upload has finished locally **and** the peer has
+   acknowledged it. A fast upload alone says nothing about download speed.
+5. **Close.** END closes one direction. Graceful close drains outgoing bytes;
+   it continues verifying incoming bytes and returning credit through peer END.
+   Interrupt or a fatal error cancels the session.
 
-Only after complete, ordered consumption does the receiver replace the media
-with padding and the exact `read:N` tag. Receipt writes can finish out of order.
-The sender observes them by LIST. Reuse requires that slot's exact receipt and
-the completion of its own upload. The segment limit
-starts at 512 KiB, grows in 256 KiB steps up to 2 MiB with receipts within three
-seconds, and halves down to 512 KiB with receipts over six seconds.
+### When a request stalls
 
-On graceful close the peers drain writes, wait for receipts and setup, and set
-their own close properties on uplink slot zero. Only the server deletes files.
-For an idle active session it requires a complete scoped listing of all 200
-slots, with every modification at least 60 seconds old by Drive's clock. It
-confirms its close marker, deletes the exact observed IDs and removes the
-anchor last. An interrupted close does not authorize deletion. The listener
-sweeps abandoned sessions on a TTL-based clock, checks each observed slot's
-identity and age, and marks the anchor before deleting. An incomplete listing
-of a setup-complete bank cannot start deletion without a prior server-close
-marker. This lets a later sweep finish a partial deletion, anchor last.
+- **Media:** if the ordered GET receives no new bytes for five seconds and later
+  data has verified, it can resume from a tagged block on another connection.
+  Already delivered bytes are skipped. A continuously progressing GET keeps its
+  connection. HTTP 200 in response to a Range request means a complete body, not
+  the requested slice.
+- **Metadata:** later sequences can expose a stuck head lookup. For a frame over
+  1 MiB the next slot can also carry its predecessor’s descriptor in `xdrivePrev`.
+  The reader may then fetch the original, already scoped slot directly. It checks
+  the whole body before exposing any bytes from that recovery read.
+- **Lost write reply:** read back the publication. For ordinary data after
+  sequence zero, a validated covering receiver watermark can also prove delivery,
+  independently of a stuck readback. Neither path resends an ambiguous mutation.
+  Sequence zero can arrive in the announcement; its ACK cannot prove a slot write.
+- **Quota and outages:** file requests and token refreshes share request pacing
+  and cooldown, including `Retry-After`. Short stall recovery is disabled during
+  cooldown. The HTTP progress watchdog measures inactivity rather than total
+  transfer time.
 
-## Request budget
+### Measurements
 
-Discovery runs on a 100 ms clock and session listings use 500 ms; missed ticks
-do not queue extra listings. `concurrency`, `flushIntervalMs`, `pollIntervalMs`,
-`maxPollIntervalMs` and `segmentBytes` do not override the Drive clocks.
-`sessionTtlSeconds` controls discovery expiry and abandoned-session
-sweeps. It also sets the no-progress allowance for ordered slots and drains,
-with a minimum of one minute.
+The [`.109` measurements and earlier comparisons](https://github.com/anonymously-hidden/Xray-core/blob/v26.10.31-resume.109/transport/internet/xdrive/README.md#removing-ordered-waits-in-109)
+include paired Drive traces and the single-session page, sustained-download,
+interrupted-read and lost-write fixtures. Local fault injection measures the
+transport; it cannot attribute a live HTTPS document’s entire first-byte delay
+to Drive or to its origin.
 
-While Drive is healthy, lookahead media GETs queue for a shared 125 ms start
-budget per profile. When a turn opens, reads whose exact generation is visible
-in LIST go before blind reads. The first waiting session with a listed read
-uses its turn for its earliest listed sequence. Blind reads retain their queue
-order, and an already granted turn can dispatch. Initial and recovery batches
-can borrow when their turn comes. The turn ends at dispatch, so responses can
-overlap. The ordered head bypasses the queue and its budget. Other requests
-start as soon as capacity and an OAuth token are available.
-Window GETs and publications use separate permits on the same media connections;
-the ordered head retains reserved capacity. Drive quota responses pause requests
-for that profile, honor `Retry-After` and space starts during recovery. While
-starts are paced, the ordered head, lookahead reads, metadata reads (including
-LIST), publications, and metadata writes (including ACKs) each queue one turn
-at the shared gate. A slow response holds its HTTP permit but releases its turn
-at dispatch, so a backlog of writes cannot take all the upcoming starts. A failed
-dial can retry a write; a lost write response still requires confirmation.
-An idle session still checks for the next publication with GET and LIST.
-Traffic depends on active sessions, GET duration and Drive's
-[per-method quotas](https://developers.google.com/workspace/drive/api/guides/quotas).
-Ten data publications per second in both directions would use 360,000 quota
-units per minute for uploads, media GETs and receipts, before LISTs or retries.
-A shared user/project quota can limit sustained throughput.
+In a two-media-connection fixture the head GET was held for up to 12 seconds;
+the two nearest successor bodies could not finish until the head did, but the
+third successor was readable. `.109` delivered the four frames and EOF in
+12.11 s. Admitting discovered media by available bytes allowed the third
+successor to verify and the idle head to retry. The same byte stream and EOF
+arrived in **5.14 s** under the race detector. Promotion leaves a healthy
+metadata GET running; verified later data still permits retrying an idle head.
 
-## Reading the timing logs
+| Browsing during a download on one session | Tagged `.109` (two runs) | Current candidate (one run) |
+|---|---:|---:|
+| Flaky 500 KB/s: browsing first-byte p95 | 12.10–16.12 s | 10.95 s |
+| Same workload: browsing completion p95 | 12.10–16.12 s | 17.16 s |
+| Same workload: bulk goodput, including startup | 246.7–249.5 KB/s | 246.5 KB/s |
+| Fast 128 MiB transfer: bulk goodput, including startup | 181.44–221.21 Mbit/s | 216.39 Mbit/s |
 
-Set `log.loglevel` to `debug` on both peers and filter for `xdrive timing`.
-Match `slot=` and the sequence in `pub=`; physical slot names repeat every
-100 publications. `at=` is UTC. Durations use a local monotonic clock. Before
-comparing peers, compare each peer's dispatch-to-result timestamps with its
-`headers + consume` durations. A server pause or clock discontinuity can
-produce a large wall gap across several independent requests.
+All 36 candidate probes overlapped the downloads and matched byte-for-byte.
+These local fixture runs do not establish a live Drive latency or throughput guarantee.
 
-| Stage | Interpretation |
-|---|---|
-| `scheduled` | Reports sealed application bytes, the segment limit and pending publications. A missing ID or quota cooldown can hold the subsequent HTTP write. |
-| `frontier_wait`, `frontier_wait_done` | A new sequence is waiting for sequence N−32 to complete both its upload and exact receipt. |
-| `http_dispatch`, `http` | Match `request` within one peer's process. `dispatch_at` on the result also records the start if its dispatch event is absent. `admit` includes `lookahead_wait` (healthy read pacing), `permit_wait` (capacity and recovery turns), and `oauth_gate_wait` (shared admission, quota cooldown and token refresh). `rechecks` counts lost lookahead starts before dispatch. |
-| HTTP transport fields | `conn_after`, `sent_after` and `first_byte_after` are elapsed times from dispatch to connection acquisition, request written and first response byte. `reused` reports whether the connection was reused. `-` means a callback did not report that phase. `headers` covers dispatch through response headers; `consume` covers the rest of the response. `wall_gap` is logged when wall elapsed time differs from monotonic elapsed time by at least 500 ms. |
-| HTTP connection fields | `conn_id` identifies the last TCP transport connection within one Xray process, or `-` if unavailable. With a dialer proxy it identifies the local stream. `conn_acquisitions` counts reported connection acquisitions for that request, including internal transport retries. A completed local request write does not establish when Drive received it or committed the publication. |
-| Media GET fields | `pub=seq:N` is the expected generation. `head` and `listed` report the role and exact LIST visibility at dispatch. `media` is the generation in the response's XDrive media type, or `-` if absent or unrecognized. A successful HTTP status can still return an older generation. |
-| `clock_gap` | Successive session poll starts disagree by at least 500 ms in wall and monotonic elapsed time. On Linux, `boot_elapsed` includes suspend time; compare it with `wall_elapsed` and `mono_elapsed`. A `-` means the boot clock was unavailable. |
-| `upload_done` | The publication write returned, including any confirmation after an ambiguous response. `ok` reports success. |
-| `discovered`, `listed`, `window_wait_id` | Initial server discovery, a revision visible in a session LIST, or a worker waiting to learn its slot's identity. A known-ID GET does not require a `listed` event. |
-| `window_stale`, `window_verified`, `window_head_gap` | First stale response for a sequence, completed and length-checked media, or a verified successor waiting on the ordered head. |
-| `read_pause`, `read_rephase` | Scheduling paused after unchanged listings, resumed after progress, or caught up to a newly listed backlog (`source=list_backlog`). Reports the latest observed sequence and queued jobs; `read_rephase` also reports the catch-up batch size. |
-| `output_wait` | Ordered bytes were ready when the local output queue was full. |
-| `first_output` | First bytes handed to the local ordered stream. For a streamed head this can precede `window_verified`; a buffered successor can finish its GET before output. Idle padding does not emit this event. |
-| `receipt_start`, `receipt_done`, `receipt_seen` | Ordered consumption allowed the ACK, its write returned, or the sender observed the exact tag in a listing. |
+Two simplifications were tried separately against `.109` and rejected:
 
-Failed admissions use `admit_failed`. Successful setup and session-list results
-are logged when they take at least a second or cross a wall-clock gap. Timing
-events contain sizes and protocol tags, with no payloads, credentials or file IDs.
+- With just one GET per existing frame, a paused 1,310,757-byte head with no
+  successor stayed silent for 20.00 s. With parallel ranges, a later range of
+  the **same frame** provided evidence to resume, cutting that wait to 5.20 s.
+- Retaining the announcement as the cleanup inventory took 91 more counted lines
+  once a delayed client could no longer create an orphan after cleanup. Cold
+  first-byte time on a 70 KiB transfer rose from 372 to 639 ms (medians of three
+  loopback runs per build with 80 ms per Drive request).
 
 ## Drive source budget (physical lines, including comments and blanks)
 
-The formatted inventory counts **3,312** physical lines. Ranges are inclusive
-and relative to `transport/internet/xdrive` unless marked `infra/`.
+The target is **below 2,000** physical lines after repository formatting. The
+three implementation files are counted in full, including the shared HTTP client.
+Mixed files count their Drive integration as below; ranges are inclusive and
+relative to `transport/internet/xdrive` unless marked `infra/`.
 
 | Source | Inclusive lines counted | Count |
 |---|---|---:|
-| `drive.go` | whole file | 1430 |
-| `client.go` | whole file | 442 |
-| `conn.go` | 7–8, 30, 58–64, 125–153, 155–161, 192–196, 198–233 | 87 |
-| `xdrive.go` | 4, 9, 12, 112–145, 153–159, 165–167, 169–172, 191–194, 203–230, 232–308, 310–328, 330–371, 377–384 | 229 |
-| `params.go` |  | 0 |
-| `storage.go` | 19–24, 28–33, 44–77 | 46 |
-| `storage_lease.go` | whole file | 55 |
+| `drive.go` | whole file | 839 |
+| `slots.go` | whole file | 678 |
+| `client.go` | whole file | 447 |
+| `conn.go` | 8, 31, 60–65, 67–73, 134–154, 156–168 | 49 |
+| `xdrive.go` | 4, 7, 11, 14, 114–175, 184–188, 194–197, 217–218, 250–302, 304–325, 327–345, 347–388 | 213 |
+| `params.go` | 74–82 | 9 |
+| `storage.go` | 10, 20–25, 29–34, 45–78 | 47 |
+| `storage_lease.go` | whole file | 61 |
 | `infra/conf/transport_method.go` | 1020–1027, 1037, 1045–1050 | 15 |
 | `infra/conf/transport_internet.go` | 266–275 | 10 |
-| `raw.go` | whole file | 998 |
-| **Total** | | **3312** |
+| **Total** | | **2368** |
