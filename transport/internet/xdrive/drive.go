@@ -28,7 +28,7 @@ import (
 
 const (
 	flatSeparator       = "~"
-	driveInlineLimit    = 12000
+	driveInlineLimit    = 18 << 10 // Announcement JSON before Base64 (24,576 characters).
 	driveMaxAnnounce    = 1 << 20
 	driveMaxInflight    = 64
 	driveMaxAttempts    = 8
