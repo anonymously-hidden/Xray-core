@@ -548,10 +548,12 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 			probeAt = time.Now().Add(slotStallTimeout / 12)
 		} else if !active || frontier < 0 || seq > max(frontier, head)+slotPollAhead && (!first || seq > r.inlineThrough.Load()) {
 			continue
+		} else if seq > frontier {
+			delay = 120 * time.Millisecond
 		}
 		first = false // Only one speculative GET outside the ordinary polling window.
 		id := r.table.Slots[target%depth]
-		file, err := r.store.readFile(readCtx, id, "description,properties")
+		file, err := r.store.readFile(readCtx, id, "description,properties(xdrivePrev)")
 		f, ok := decodeSlot(file.Description)
 		if err == nil && ok && f.seq >= target && f.seq%depth == target%depth {
 			if p, valid := decodeSlot(file.Properties["xdrivePrev"]); valid && p.seq == f.seq-1 && p.size > slotProgressiveMax && p.size <= slotMaxFrame && len(p.data) == 0 {

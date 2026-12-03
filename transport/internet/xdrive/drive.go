@@ -705,7 +705,7 @@ func (s *driveStorage) readFrameStream(ctx context.Context, id string, f slotFra
 func (s *driveStorage) takeIDs(ctx context.Context, depth int) ([]string, error) {
 	count := 2*(depth+1) + 1 // Both slot tables, their watermarks and the announcement.
 	var batch struct{ IDs []string }
-	target := fmt.Sprintf("%s/generateIds?count=%d&space=%s", filesURL, count, s.space)
+	target := fmt.Sprintf("%s/generateIds?count=%d&space=%s&fields=ids", filesURL, count, s.space)
 	if err := s.getJSON(ctx, target, 256<<10, &batch, nil); err != nil {
 		return nil, err
 	}
