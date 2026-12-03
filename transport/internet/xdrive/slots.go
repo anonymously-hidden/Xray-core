@@ -38,6 +38,7 @@ const (
 	slotProgressiveMax = 1 << 20  // One progressive GET amortizes latency for small frames.
 	slotReadAhead      = 24
 	slotPollAhead      = 4 // Empty positions polled beyond the observed frontier.
+	slotPollInterval   = 40 * time.Millisecond
 	slotBusyUploads    = 4
 	slotBusyGather     = 200 * time.Millisecond // A full frame or input pause ends gathering sooner.
 	slotMediaAck       = 250 * time.Millisecond
@@ -46,7 +47,10 @@ const (
 
 func slotBlocks(size int) int { return (size + slotTagBlock - 1) / slotTagBlock }
 
-var errWriteStopped = errors.New("write stopped")
+var (
+	errWriteStopped = errors.New("write stopped")
+	errSlotPeerEnd  = errors.New("ordered peer END")
+)
 
 type slotFrame struct {
 	seq      int64
@@ -428,6 +432,7 @@ type slotReader struct {
 	ch                                                     chan []byte
 	wake, ack                                              *signal.Notifier
 	credit                                                 atomic.Pointer[slotCredit]
+	delayedPolls                                           [slotReadAhead]atomic.Pointer[slotPollWait]
 	delivered, frontier, verified, activeAt, inlineThrough atomic.Int64
 	wg                                                     sync.WaitGroup
 }
@@ -440,6 +445,11 @@ type readSlot struct {
 	started time.Time
 	before  int64 // Ordered bytes at media admission, including overlapping fetches.
 	err     error
+}
+
+type slotPollWait struct {
+	seq     int64
+	reached chan struct{}
 }
 
 func newSlotReader(dir slotDirection, first []byte, writerDone <-chan struct{}) *slotReader {
@@ -473,6 +483,32 @@ func (r *slotReader) Wake() {
 
 func advance(counter *atomic.Int64, n int64) {
 	for old := counter.Load(); old < n && !counter.CompareAndSwap(old, n); old = counter.Load() {
+	}
+}
+
+// Wake only delayed lookups that the observed frontier actually reached.
+func (r *slotReader) advanceFrontier(seq int64) {
+	for old := r.frontier.Load(); old < seq; old = r.frontier.Load() {
+		if !r.frontier.CompareAndSwap(old, seq) {
+			continue
+		}
+		first := max(old+1, seq-slotReadAhead+1)
+		for offset := range seq - first + 1 {
+			entry := &r.delayedPolls[(first+offset)%slotReadAhead]
+			if poll := entry.Load(); poll != nil && poll.seq <= seq && entry.CompareAndSwap(poll, nil) {
+				close(poll.reached)
+			}
+		}
+		return
+	}
+}
+
+func waitSlotPoll(ctx context.Context, delay time.Duration, wake, reached <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	case <-wake:
+	case <-reached:
 	}
 }
 
@@ -528,11 +564,15 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 	var gapSince time.Time
 	triedHint := false
 	delay, wake := r.maxPollInterval, j.ahead.Done()
-	for first := true; ctx.Err() == nil; waitFor(ctx, time.After(delay), wake) {
+	misses := 0
+	var delayed *slotPollWait
+	var reached <-chan struct{}
+	for first := true; ctx.Err() == nil; waitSlotPoll(ctx, delay, wake, reached) {
 		head, frontier := r.head(), r.frontier.Load()
 		active := time.Since(time.Unix(0, r.activeAt.Load())) < r.eagerWindow
 		readCtx, target := search, seq // A progressing lookup survives head promotion.
-		wake, delay = j.ahead.Done(), 40*time.Millisecond
+		wake, delay, reached = j.ahead.Done(), slotPollInterval, nil
+		speculative := false
 		if !active {
 			delay = r.maxPollInterval
 		}
@@ -547,9 +587,10 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 			offset++
 			probeAt = time.Now().Add(slotStallTimeout / 12)
 		} else if !active || frontier < 0 || seq > max(frontier, head)+slotPollAhead && (!first || seq > r.inlineThrough.Load()) {
+			misses = 0
 			continue
 		} else if seq > frontier {
-			delay = 120 * time.Millisecond
+			speculative = true
 		}
 		first = false // Only one speculative GET outside the ordinary polling window.
 		id := r.table.Slots[target%depth]
@@ -566,8 +607,28 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 					advance(&r.inlineThrough, f.seq+slotReadAhead-1)
 				}
 			}
-			advance(&r.frontier, f.seq)
+			r.advanceFrontier(f.seq)
 			r.activeAt.Store(time.Now().UnixNano())
+		}
+		idle := err == errNotFound && seq < depth // First-lap files are created on first publication.
+		stale := ok && f.seq < seq && f.seq%depth == seq%depth
+		if speculative && r.frontier.Load() < seq && (idle || err == nil && (file.Description == "" || stale)) {
+			misses = min(misses+1, 3)
+			delay *= time.Duration(misses)
+			if misses > 1 {
+				if delayed == nil {
+					delayed = &slotPollWait{seq: seq, reached: make(chan struct{})}
+					entry := &r.delayedPolls[seq%slotReadAhead]
+					entry.Store(delayed)
+					defer entry.CompareAndSwap(delayed, nil)
+				}
+				reached = delayed.reached
+				if r.frontier.Load() >= seq { // The frontier may have advanced before registration.
+					delay = 0
+				}
+			}
+		} else {
+			misses = 0
 		}
 		switch {
 		case target != seq: // Probe results are evidence of a gap, never authority to read a body.
@@ -588,7 +649,6 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 				j.started = time.Time{} // Discard the stale read and return to authoritative metadata.
 			}
 		}
-		idle := err == errNotFound && seq < depth // First-lap files are created on first publication.
 		if head != seq || (err == nil || idle) && (file.Description == "" || ok) && r.frontier.Load() <= seq {
 			gapSince = time.Time{}
 		} else if gapSince.IsZero() {
@@ -601,8 +661,8 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 }
 
 func (r *slotReader) run(writerDone <-chan struct{}) {
-	ctx, finish := context.WithCancel(r.ctx)
-	defer finish()
+	ctx, finish := context.WithCancelCause(r.ctx)
+	defer finish(nil)
 	defer close(r.ch)
 	r.wg.Go(func() { r.ackLoop(ctx, writerDone) })
 	width := min(slotReadAhead, len(r.table.Slots))
@@ -635,7 +695,11 @@ func (r *slotReader) run(writerDone <-chan struct{}) {
 		if j.err != nil {
 			r.fail(j.err) // A prior cancellation keeps its original cause.
 		}
-		if j.end || ctx.Err() != nil {
+		if j.end {
+			finish(errSlotPeerEnd)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		credit := *r.credit.Load()
@@ -649,7 +713,7 @@ func (r *slotReader) run(writerDone <-chan struct{}) {
 	}
 }
 
-// The sole watermark writer flushes even a partial batch when the ordered reader reaches END.
+// Ordered peer END arrives after the sender has obtained its last required credit.
 func (r *slotReader) ackLoop(live context.Context, writerDone <-chan struct{}) {
 	ctx := context.WithValue(r.ctx, headKey{}, true)
 	t := time.NewTicker(slotMediaAck)
@@ -667,6 +731,9 @@ func (r *slotReader) ackLoop(live context.Context, writerDone <-chan struct{}) {
 		}
 		lastWrite = time.Now()
 		description, _ := json.Marshal(credit)
+		if context.Cause(live) == errSlotPeerEnd {
+			return
+		}
 		if err := r.store.writeFile(ctx, r.table.Watermark, name, driveFile{Description: string(description)}, nil, nil, nil); err != nil {
 			r.fail(errors.New("cannot publish Drive watermark").Base(err))
 			return

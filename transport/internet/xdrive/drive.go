@@ -738,8 +738,12 @@ func (s *driveStorage) lookup(ctx context.Context, path string, cleanup bool) (m
 		query += " or " + children
 	}
 	fields := "id,name,mimeType"
+	listedParents := path == sessionsDir && s.space == "appDataFolder"
 	if path == sessionsDir {
 		fields += ",description,createdTime"
+	}
+	if listedParents {
+		fields += ",parents"
 	}
 	q := url.Values{
 		"q":      {"'" + quote(s.folder) + "' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder' and (" + query + ")"},
@@ -781,7 +785,14 @@ func (s *driveStorage) lookup(ctx context.Context, path string, cleanup bool) (m
 					continue
 				}
 				created = clock.observed.Add(-max(0, clock.served.Sub(created)))
-				entries[rest] = Entry{Name: rest, created: created, driveID: f.ID, driveDescription: f.Description}
+				entry := Entry{Name: rest, created: created, driveID: f.ID, driveDescription: f.Description}
+				if listedParents && len(f.Parents) == 1 {
+					id := f.Parents[0] // Drive already scoped the listing to the parent in appDataFolder.
+					if id != "appDataFolder" && id != "root" && slotIDPattern.MatchString(id) {
+						entry.driveParentID = id
+					}
+				}
+				entries[rest] = entry
 			}
 		}
 		if page.NextPageToken == "" {
@@ -811,11 +822,15 @@ func (s *driveStorage) readRing(ctx context.Context, session string, e Entry) (*
 	r := decodeRing(data, session, &s.unchecked)
 	s.boundFolder = s.folder
 	if r != nil && (s.folder == "root" || s.folder == "appDataFolder") { // First-use scope checks need the canonical ID.
-		folder, err := s.readFile(ctx, s.folder, "id")
-		if err != nil || folder.ID == "" {
-			return nil, cmp.Or[error](err, errDriveScope)
+		if s.space == "appDataFolder" && e.driveParentID != "" {
+			s.boundFolder = e.driveParentID
+		} else {
+			folder, err := s.readFile(ctx, s.folder, "id")
+			if err != nil || folder.ID == "" {
+				return nil, cmp.Or[error](err, errDriveScope)
+			}
+			s.boundFolder = folder.ID
 		}
-		s.boundFolder = folder.ID
 	}
 	return r, nil
 }
@@ -827,13 +842,21 @@ func (s *driveStorage) Delete(ctx context.Context, name string) error {
 	}
 	delete(ids, "")
 	for id := range ids {
-		if err := s.pace(ctx, &s.nextDelete, 200*time.Millisecond); err != nil { // Cleanup has its own pacing clock.
-			return err
-		}
-		target := filesURL + "/" + url.PathEscape(id) + "?supportsAllDrives=true"
-		if _, err := s.request(ctx, metadataLane, http.MethodDelete, target, "", nil, 4096, nil); err != nil && err != errNotFound {
+		if err := s.deleteFile(ctx, id); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *driveStorage) deleteFile(ctx context.Context, id string) error {
+	if err := s.pace(ctx, &s.nextDelete, 200*time.Millisecond); err != nil { // Cleanup has its own pacing clock.
+		return err
+	}
+	target := filesURL + "/" + url.PathEscape(id) + "?supportsAllDrives=true"
+	_, err := s.request(ctx, metadataLane, http.MethodDelete, target, "", nil, 4096, nil)
+	if err == errNotFound {
+		return nil
+	}
+	return err
 }
