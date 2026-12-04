@@ -23,7 +23,9 @@ an inbound tag. XDrive cannot classify requests inside an encrypted HTTP/2
 connection. Keep experimental and legacy listeners in different storage folders.
 
 For mixed interactive and bulk traffic on one outbound, set `"multiplexSplit": "warm"`
-on the client. XDriveMultiplex uses SMUX v1, so update both experimental peers together.
+on the client. XDriveMultiplex uses SMUX v1. The experimental `XDMUX02` format
+signals an aborted logical connection separately from a write half-close.
+Use the same experimental version on both peers.
 All split modes admit initial connections to carrier one. When a live TCP
 stream transfers at least 128 KiB within a four-second observation window,
 the client can send later connections to the less busy carrier. The `warm`

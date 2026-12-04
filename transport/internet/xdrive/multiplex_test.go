@@ -37,7 +37,7 @@ func TestCancelledStreamOpenPreservesCarrier(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		_, err := openStream(ctx, context.Background(), client)
+		_, err := openStream(ctx, context.Background(), client.OpenStream)
 		result <- err
 	}()
 	select {
@@ -73,7 +73,7 @@ func TestCancelledStreamOpenPreservesCarrier(t *testing.T) {
 
 	next, cancelNext := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelNext()
-	clientStream, err := openStream(next, context.Background(), client)
+	clientStream, err := openStream(next, context.Background(), client.OpenStream)
 	if err != nil {
 		t.Fatal(err)
 	}

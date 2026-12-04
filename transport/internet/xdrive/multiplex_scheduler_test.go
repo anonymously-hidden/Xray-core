@@ -57,11 +57,20 @@ func TestMultiplexFallsBackToExistingCarrierBeforeReturningStream(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	control, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerControl, err := server.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerControl.Close()
 	pool := NewMultiplexClient()
 	defer pool.Close()
 	busy := &multiplexTrackedStream{}
 	busy.observe(multiplexBulkBytes, time.Now())
-	pool.lanes[0].mux = &streamCarrier{Session: client, raw: left, streams: map[*multiplexTrackedStream]struct{}{busy: {}}}
+	pool.lanes[0].mux = &streamCarrier{Session: client, raw: left, control: control, abortGate: make(chan struct{}, 1), streams: map[*multiplexTrackedStream]struct{}{busy: {}}}
 	settings := &internet.MemoryStreamConfig{ProtocolName: "missing-test-transport", ProtocolSettings: &Config{MultiplexSplit: "lazy"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

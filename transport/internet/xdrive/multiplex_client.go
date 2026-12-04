@@ -15,7 +15,10 @@ import (
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
-const multiplexPreface = "XDMUX01\n"
+const (
+	multiplexPreface      = "XDMUX02\n"
+	multiplexSetupTimeout = 15 * time.Second
+)
 
 // MultiplexEnabled reports whether the parsed settings opt in to XDrive's TCP-only mux.
 func MultiplexEnabled(settings any) bool {
@@ -50,9 +53,12 @@ type multiplexLane struct {
 
 type streamCarrier struct {
 	*smux.Session
-	raw      stat.Connection
-	streams  map[*multiplexTrackedStream]struct{} // protected by the owning MultiplexClient.mu
-	warmOnce sync.Once
+	raw       stat.Connection
+	control   *smux.Stream
+	openMu    sync.Mutex
+	abortGate chan struct{}
+	streams   map[*multiplexTrackedStream]struct{} // protected by the owning MultiplexClient.mu
+	warmOnce  sync.Once
 }
 
 func abortStreamConn(conn stat.Connection) {
@@ -110,10 +116,11 @@ func (p *MultiplexClient) Dial(ctx context.Context, dest net.Destination, cfg *i
 	}
 	errors.LogDebug(ctx, "xdrive multiplex opened stream ", stream.ID(), " lane ", lane+1,
 		" source port ", sourcePort, " busy ", busy[0], "/", busy[1])
+	conn := &multiplexClientStream{Stream: stream, carrier: carrier, owner: p.ctx}
 	if !auto {
-		return stream, nil
+		return conn, nil
 	}
-	tracked := &multiplexTrackedStream{Connection: stream, pool: p, carrier: carrier}
+	tracked := &multiplexTrackedStream{Connection: conn, pool: p, carrier: carrier}
 	tracked.onBulk = func() {
 		errors.LogDebug(ctx, "xdrive multiplex observed bulk stream ", stream.ID(), " lane ", lane+1,
 			" source port ", sourcePort)
@@ -136,7 +143,7 @@ func (p *MultiplexClient) Dial(ctx context.Context, dest net.Destination, cfg *i
 func (p *MultiplexClient) warmStandby(ctx context.Context, dest net.Destination, cfg *internet.MemoryStreamConfig, carrier *streamCarrier) {
 	carrier.warmOnce.Do(func() {
 		go func() {
-			warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), multiplexSetupTimeout)
 			defer cancel()
 			_, err := p.session(warmCtx, dest, cfg, 1)
 			if err != nil {
@@ -149,7 +156,18 @@ func (p *MultiplexClient) warmStandby(ctx context.Context, dest net.Destination,
 }
 
 func (p *MultiplexClient) openOnCarrier(ctx context.Context, carrier *streamCarrier, lane int) (*smux.Stream, error) {
-	stream, err := openStream(ctx, p.ctx, carrier.Session)
+	stream, err := openStream(ctx, p.ctx, func() (*smux.Stream, error) {
+		// Keep SYN order identical to stream ID order for the peer's abort reader.
+		carrier.openMu.Lock()
+		defer carrier.openMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := p.ctx.Err(); err != nil {
+			return nil, err
+		}
+		return carrier.OpenStream()
+	})
 	if err == nil || ctx.Err() != nil || p.ctx.Err() != nil || err == smux.ErrTimeout {
 		return stream, err
 	}
@@ -163,14 +181,14 @@ func (p *MultiplexClient) openOnCarrier(ctx context.Context, carrier *streamCarr
 	return nil, err
 }
 
-func openStream(ctx, owner context.Context, mux *smux.Session) (*smux.Stream, error) {
+func openStream(ctx, owner context.Context, open func() (*smux.Stream, error)) (*smux.Stream, error) {
 	type result struct {
 		stream *smux.Stream
 		err    error
 	}
 	completed := make(chan result)
 	go func() {
-		stream, err := mux.OpenStream()
+		stream, err := open()
 		select {
 		case completed <- result{stream, err}:
 			return
@@ -238,7 +256,7 @@ func dialMultiplex(ctx context.Context, dest net.Destination, cfg *internet.Memo
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(multiplexSetupTimeout)
 	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
 		deadline = until
 	}
@@ -265,7 +283,13 @@ func dialMultiplex(ctx context.Context, dest net.Destination, cfg *internet.Memo
 		abortStreamConn(conn)
 		return nil, err
 	}
-	return &streamCarrier{Session: mux, raw: conn}, nil
+	control, err := openStream(ctx, ctx, mux.OpenStream)
+	if err != nil {
+		abortStreamConn(conn)
+		_ = mux.Close()
+		return nil, err
+	}
+	return &streamCarrier{Session: mux, raw: conn, control: control, abortGate: make(chan struct{}, 1)}, nil
 }
 
 func (p *MultiplexClient) Close() error {
