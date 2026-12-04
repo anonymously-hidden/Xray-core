@@ -60,6 +60,10 @@ func getTProxyType(s *internet.MemoryStreamConfig) internet.SocketConfig_TProxyM
 
 func (w *tcpWorker) callback(conn stat.Connection) {
 	ctx, cancel := context.WithCancel(w.ctx)
+	if stream, ok := conn.(interface{ XDriveAbortContext() context.Context }); ok {
+		stop := context.AfterFunc(stream.XDriveAbortContext(), cancel)
+		defer stop()
+	}
 	sid := session.NewID()
 	ctx = c.ContextWithID(ctx, sid)
 

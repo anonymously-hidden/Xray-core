@@ -12,9 +12,11 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/xdrive"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -49,6 +51,7 @@ type AlwaysOnInboundHandler struct {
 	proxy          proxy.Inbound
 	workers        []worker
 	mux            *mux.Server
+	xdriveUsers    *xdriveTCPUsers
 	tag            string
 }
 
@@ -68,6 +71,12 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 	if err != nil {
 		return nil, errors.New("failed to parse stream config").Base(err)
 	}
+	xdriveMultiplex := mss.ProtocolName == "xdrive" && xdrive.MultiplexEnabled(mss.ProtocolSettings)
+	if xdriveMultiplex {
+		if err := validateXDriveMultiplexInbound(proxyConfig); err != nil {
+			return nil, err
+		}
+	}
 
 	newCtx := session.ContextWithInbound(ctx, &session.Inbound{Tag: tag, Source: src})
 	newCtx = session.ContextWithContent(newCtx, &session.Content{SniffingRequest: sniffingRequest})
@@ -86,8 +95,22 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 		receiverConfig: receiverConfig,
 		proxyConfig:    proxyConfig,
 		proxy:          p,
-		mux:            mux.NewServer(ctx),
 		tag:            tag,
+	}
+	var dispatch routing.Dispatcher
+	if xdriveMultiplex {
+		users, ok := p.(proxy.UserManager)
+		if !ok {
+			return nil, errors.New("xdrive multiplex inbound needs VLESS user management")
+		}
+		dispatch, err = newXDriveTCPDispatcher(ctx)
+		if err != nil {
+			return nil, err
+		}
+		h.xdriveUsers = &xdriveTCPUsers{Inbound: p, UserManager: users}
+	} else {
+		h.mux = mux.NewServer(ctx)
+		dispatch = h.mux
 	}
 
 	uplinkCounter, downlinkCounter := getStatCounter(core.MustFromContext(ctx), tag)
@@ -117,7 +140,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 				proxy:           p,
 				stream:          mss,
 				tag:             tag,
-				dispatcher:      h.mux,
+				dispatcher:      dispatch,
 				sniffingRequest: sniffingRequest,
 				uplinkCounter:   uplinkCounter,
 				downlinkCounter: downlinkCounter,
@@ -139,7 +162,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 						stream:          mss,
 						recvOrigDest:    receiverConfig.ReceiveOriginalDestination,
 						tag:             tag,
-						dispatcher:      h.mux,
+						dispatcher:      dispatch,
 						sniffingRequest: sniffingRequest,
 						uplinkCounter:   uplinkCounter,
 						downlinkCounter: downlinkCounter,
@@ -154,7 +177,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 						proxy:           p,
 						address:         address,
 						port:            net.Port(port),
-						dispatcher:      h.mux,
+						dispatcher:      dispatch,
 						sniffingRequest: sniffingRequest,
 						uplinkCounter:   uplinkCounter,
 						downlinkCounter: downlinkCounter,
@@ -192,7 +215,9 @@ func (h *AlwaysOnInboundHandler) Close() error {
 	for _, worker := range h.workers {
 		errs = append(errs, worker.Close())
 	}
-	errs = append(errs, h.mux.Close())
+	if h.mux != nil {
+		errs = append(errs, h.mux.Close())
+	}
 	errs = append(errs, common.Close(h.proxy))
 	if err := errors.Combine(errs...); err != nil {
 		return errors.New("failed to close all resources").Base(err)
@@ -205,6 +230,9 @@ func (h *AlwaysOnInboundHandler) Tag() string {
 }
 
 func (h *AlwaysOnInboundHandler) GetInbound() proxy.Inbound {
+	if h.xdriveUsers != nil {
+		return h.xdriveUsers
+	}
 	return h.proxy
 }
 

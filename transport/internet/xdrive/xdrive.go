@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -175,10 +176,11 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 }
 
 type Listener struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	storage *storageOwner
-	addConn internet.ConnHandler
+	multiplex bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	storage   *storageOwner
+	addConn   internet.ConnHandler
 	params
 
 	handled       map[string]time.Time
@@ -194,6 +196,17 @@ type Listener struct {
 type seenAnnouncement struct {
 	first, last time.Time
 	warned      bool
+	accepted    *acceptedAnnouncement
+}
+
+type acceptedAnnouncement struct {
+	id      string // Only the exact Drive file admitted from the scoped listing.
+	deleted atomic.Bool
+}
+
+type announcementCleanup struct {
+	name     string
+	accepted *acceptedAnnouncement
 }
 
 func Serve(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {
@@ -209,6 +222,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 
 	listenerCtx, cancel := context.WithCancel(context.Background())
 	listener := &Listener{
+		multiplex:     config.GetMultiplex(),
 		ctx:           listenerCtx,
 		cancel:        cancel,
 		storage:       storage,
@@ -254,13 +268,13 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 	}
 	now := time.Now()
 	accepted := false
-	var discard []string
+	drive, _ := l.storage.backend.(*driveStorage)
+	var discard []announcementCleanup
 	for _, listed := range sessions {
-		name := sessionsDir + "/" + listed.Name
 		id, ok := announceParts(listed.Name)
 		if !ok || !safeSessionID(id) {
 			if !ok && safeSessionID(listed.Name) {
-				discard = append(discard, name)
+				discard = append(discard, announcementCleanup{name: listed.Name})
 			}
 			continue
 		}
@@ -279,13 +293,27 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 				continue // Retry this announcement on the next successful poll.
 			}
 			accepted, handled = true, true
-			l.addConn(conn)
+			if drive != nil && drive.space == "appDataFolder" && listed.driveID != "" {
+				a.accepted = &acceptedAnnouncement{id: listed.driveID}
+			}
+			if l.multiplex {
+				l.loopWG.Go(func() { l.acceptMultiplex(conn) })
+			} else {
+				l.addConn(conn)
+			}
 		}
 		l.announcements[listed.Name] = a
 		if handled {
 			l.handled[id] = now
 		}
-		discard = append(discard, name)
+		entry := announcementCleanup{name: listed.Name}
+		if file := a.accepted; file != nil && file.id == listed.driveID {
+			if file.deleted.Load() {
+				continue // A stale listing can outlive successful deletion of this exact file.
+			}
+			entry.accepted = file
+		}
+		discard = append(discard, entry)
 	}
 	l.drop(logCtx, discard)
 	if !now.Before(l.nextPrune) {
@@ -324,18 +352,32 @@ func (l *Listener) accept(logCtx context.Context, id string, listed Entry, expir
 	return nil, err
 }
 
-func (l *Listener) drop(logCtx context.Context, names []string) {
-	if len(names) == 0 || !l.cleaning.TryLock() {
+func (l *Listener) drop(logCtx context.Context, entries []announcementCleanup) {
+	if len(entries) == 0 || !l.cleaning.TryLock() {
 		return // A later complete list will rediscover anything still present.
 	}
 	l.loopWG.Go(func() {
 		defer l.cleaning.Unlock()
 		var backoff time.Duration
-		for _, name := range names {
+		drive, _ := l.storage.backend.(*driveStorage)
+		for _, entry := range entries {
 			if l.ctx.Err() != nil {
 				return
 			}
-			if err := l.storage.Delete(l.ctx, name); err != nil {
+			name := sessionsDir + "/" + entry.name
+			var err error
+			if file := entry.accepted; file != nil && drive != nil && drive.space == "appDataFolder" {
+				if file.deleted.Load() {
+					continue
+				}
+				err = drive.deleteFile(l.ctx, file.id)
+				if err == nil {
+					file.deleted.Store(true)
+				}
+			} else {
+				err = l.storage.Delete(l.ctx, name)
+			}
+			if err != nil {
 				errors.LogDebug(logCtx, "failed to drop ", name, ": ", err)
 				backoff = cleanupRetryDelay + jitter(cleanupRetryDelay)
 			}

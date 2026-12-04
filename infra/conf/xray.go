@@ -23,6 +23,7 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/inbound"
 	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/xdrive"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -340,11 +341,16 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 	return nil
 }
 
-// validateXDrive allows only VLESS with encryption on xdrive, and on the client Mux.Cool for every connection
+// validateXDrive enforces the VLESS contract for the selected XDrive mode.
 func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.MultiplexingConfig, pl *net.PortList) error {
 	if ss == nil || ss.ProtocolName != "xdrive" {
 		return nil
 	}
+	transport, err := ss.GetEffectiveTransportSettings()
+	if err != nil {
+		return err
+	}
+	multiplex := xdrive.MultiplexEnabled(transport)
 	switch c := ts.(type) {
 	case *outbound.Config:
 		a, err := c.Vnext.User.Account.GetInstance()
@@ -355,18 +361,21 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 		if account.Flow != "" {
 			return errors.New(`the xdrive transport doesn't support VLESS "flow"`)
 		}
-		if account.Encryption == "none" {
+		if account.Encryption == "none" || multiplex && account.Encryption == "" {
 			return errors.New(`the xdrive transport needs VLESS "encryption", run "xray vlessenc" to get one`)
 		}
-		// reverse opens its own mux
-		if account.Reverse == nil && (ms == nil || !ms.Enabled || ms.Concurrency < 0 || ms.XudpConcurrency < 0 || ms.XudpProxyUDP443 == "skip") {
+		if multiplex {
+			if account.Reverse != nil || ms.GetEnabled() {
+				return errors.New(`xdrive multiplex requires VLESS Reverse and outbound mux to be disabled`)
+			}
+		} else if account.Reverse == nil && (ms == nil || !ms.Enabled || ms.Concurrency < 0 || ms.XudpConcurrency < 0 || ms.XudpProxyUDP443 == "skip") {
 			return errors.New(`the xdrive transport needs "mux" enabled, with no negative "concurrency" or "xudpConcurrency" and no "xudpProxyUDP443":"skip"`)
 		}
 		if account.Testpre != 0 {
 			return errors.New(`the xdrive transport doesn't support VLESS "testpre"`)
 		}
 	case *inbound.Config:
-		if c.Decryption == "none" {
+		if c.Decryption == "none" || multiplex && c.Decryption == "" {
 			return errors.New(`the xdrive transport needs VLESS "decryption", run "xray vlessenc" to get one`)
 		}
 		for _, user := range c.Users {
@@ -374,8 +383,12 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 			if err != nil {
 				return err
 			}
-			if a.(*vless.Account).Flow != "" {
+			account := a.(*vless.Account)
+			if account.Flow != "" {
 				return errors.New(`the xdrive transport doesn't support VLESS "flow"`)
+			}
+			if multiplex && account.Reverse != nil {
+				return errors.New(`xdrive multiplex requires VLESS Reverse to be disabled`)
 			}
 		}
 		// every port gets its own listener on the same folder, and each of them accepts the same session
@@ -454,7 +467,10 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		senderSettings.MultiplexSettings = ms
 	}
 
-	if c.MuxResume != nil && c.MuxResume.Enabled {
+	xdriveMultiplex := senderSettings.StreamSettings.GetProtocolName() == "xdrive" &&
+		c.StreamSetting.XDRIVESettings != nil && c.StreamSetting.XDRIVESettings.Multiplex
+	legacyMuxResume := !xdriveMultiplex && c.MuxResume != nil && c.MuxResume.Enabled
+	if legacyMuxResume {
 		if c.Tag == "" {
 			return nil, errors.New(`"muxResume.enabled" requires the outbound to have a "tag" (policies are per-tag; untagged would silently do nothing)`)
 		}
@@ -469,7 +485,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	if err != nil {
 		return nil, errors.New("failed to load outbound detour config for protocol ", c.Protocol).Base(err)
 	}
-	if c.MuxResume != nil && c.MuxResume.Enabled {
+	if legacyMuxResume {
 		if vc, ok := rawConfig.(*VLessOutboundConfig); ok && vc.HasVisionFlow() {
 			return nil, errors.New(`"muxResume" is useless with "flow":"xtls-rprx-vision": the server restricts Vision mux to UDP-only and breaks the TCP sessions resume protects`)
 		}
