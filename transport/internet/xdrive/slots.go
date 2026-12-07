@@ -24,20 +24,25 @@ import (
 const (
 	slotMagic        = "XDRVSL04"
 	slotHeaderLen    = len(slotMagic) + 13
-	slotInlineLimit  = 18 << 10
+	slotInlineLimit  = 5 << 10
 	slotInline       = 1
 	slotEnd          = 3
 	slotErr          = 4
 	slotStream       = 5
 	slotStallTimeout = time.Minute
 
-	slotBodyHeader     = 8 // Per-block sequence tag rejects older laps.
-	slotTagBlock       = 256 << 10
-	slotReadChunk      = 32 << 10 // Payload delivery granularity.
-	slotMaxFrame       = 4 << 20  // Below Drive's 5 MB multipart upload limit.
-	slotProgressiveMax = 1 << 20  // One progressive GET amortizes latency for small frames.
+	slotBodyHeader      = 8 // Per-block sequence tag rejects older laps.
+	slotTagBlock        = 256 << 10
+	slotReadChunk       = 32 << 10          // Payload delivery granularity.
+	slotMaxFrame        = 4 << 20           // Below Drive's 5 MB multipart upload limit.
+	slotProgressiveMax  = 1 << 20           // One progressive GET amortizes latency for small frames.
+	slotMaxMediaBody    = 6 * (1 << 20) / 5 // 1.2 MiB including the per-block sequence tags.
+	slotMaxMediaPayload = slotMaxMediaBody - (slotMaxMediaBody+slotTagBlock-1)/slotTagBlock*slotBodyHeader
+	// A progressive frame also carries its prefix in description.
+	slotMaxUploadFrame = max(slotMaxMediaPayload, min(slotProgressiveMax, slotInlineLimit+slotMaxMediaPayload))
 	slotReadAhead      = 24
 	slotPollAhead      = 4 // Empty positions polled beyond the observed frontier.
+	slotPollInterval   = 40 * time.Millisecond
 	slotBusyUploads    = 4
 	slotBusyGather     = 200 * time.Millisecond // A full frame or input pause ends gathering sooner.
 	slotMediaAck       = 250 * time.Millisecond
@@ -46,7 +51,10 @@ const (
 
 func slotBlocks(size int) int { return (size + slotTagBlock - 1) / slotTagBlock }
 
-var errWriteStopped = errors.New("write stopped")
+var (
+	errWriteStopped = errors.New("write stopped")
+	errSlotPeerEnd  = errors.New("ordered peer END")
+)
 
 type slotFrame struct {
 	seq      int64
@@ -79,9 +87,10 @@ func decodeSlot(description string) (slotFrame, bool) {
 
 // A direction publishes its slot IDs and reader-owned watermark; name stays local.
 type slotTable struct {
-	Slots     []string `json:"s"`
-	Watermark string   `json:"w"`
-	name      string
+	Slots      []string `json:"s"`
+	Watermark  string   `json:"w"`
+	StandbyACK string   `json:"w2,omitempty"`
+	name       string
 }
 
 // Up and Down are relative to the client. Lazy slots are created on first write.
@@ -109,6 +118,9 @@ func decodeRing(b []byte, session string, unchecked *sync.Map) *ring {
 		if len(t.Slots) == 0 || len(t.Slots) > maxConcurrency || !bind(t.Watermark, t.name+"/w") {
 			return nil
 		}
+		if t.StandbyACK != "" && !bind(t.StandbyACK, t.name+"/w2") {
+			return nil
+		}
 		for i, id := range t.Slots {
 			if !bind(id, t.name+"/s"+strconv.Itoa(i)) {
 				return nil
@@ -120,9 +132,9 @@ func decodeRing(b []byte, session string, unchecked *sync.Map) *ring {
 
 func lazyRing(session string, depth int, ids []string) ring {
 	table := func(name string, batch []string) slotTable {
-		return slotTable{Slots: batch[:depth:depth], Watermark: batch[depth], name: name}
+		return slotTable{Slots: batch[:depth:depth], Watermark: batch[depth], StandbyACK: batch[depth+1], name: name}
 	}
-	return ring{Lazy: true, Up: table(uplinkPrefix(session), ids), Down: table(downlinkPrefix(session), ids[depth+1:])}
+	return ring{Lazy: true, Up: table(uplinkPrefix(session), ids), Down: table(downlinkPrefix(session), ids[depth+2:])}
 }
 
 func (w *slotWriter) writeFrame(ctx context.Context, f slotFrame) error {
@@ -149,7 +161,12 @@ func (w *slotWriter) writeFrame(ctx context.Context, f slotFrame) error {
 			ack := slotCredit{Seq: w.acked.Load()} // Reuse the regular credit poll's receipt.
 			var err error
 			if ack.Seq < f.seq {
-				ack, err = w.readCredit(ctx, w.started.Load())
+				last := w.started.Load()
+				if w.table.StandbyACK != "" {
+					ack, err = w.readDualCredit(ctx, last, f.seq-1, false)
+				} else {
+					ack, err = w.readCredit(ctx, last)
+				}
 			}
 			return err == nil && ack.Seq >= f.seq && ack.Seq-f.seq < depth, err // The fence excludes the next lap.
 		}
@@ -193,7 +210,11 @@ type slotCredit struct {
 }
 
 func (w *slotWriter) readCredit(ctx context.Context, last int64) (slotCredit, error) {
-	f, err := w.store.readFile(ctx, w.table.Watermark, "description")
+	return w.readCreditFile(ctx, w.table.Watermark, last)
+}
+
+func (w *slotWriter) readCreditFile(ctx context.Context, id string, last int64) (slotCredit, error) {
+	f, err := w.store.readFile(ctx, id, "description")
 	a := slotCredit{Seq: -1, Rate: -1}
 	if err == nil && f.Description != "" && (json.Unmarshal([]byte(f.Description), &a) != nil || a.Seq < 0 || a.Seq > last || a.Rate < 0 || a.Rate > slotMaxFrame*maxConcurrency) {
 		err = errCredit
@@ -271,8 +292,18 @@ func (w *slotWriter) waitCredit(size int64) bool {
 		if sleepContext(w.ctx, time.Until(w.nextCredit)) != nil {
 			break
 		}
-		ctx, cancel := context.WithTimeout(context.WithValue(w.ctx, headKey{}, true), 15*time.Second)
-		ack, err := w.readCredit(ctx, w.next-1)
+		budget := 15 * time.Second
+		if !full && w.table.StandbyACK != "" {
+			budget = slotMediaAck // An opportunistic read must yield while the window has room.
+		}
+		ctx, cancel := context.WithTimeout(context.WithValue(w.ctx, headKey{}, true), budget)
+		var ack slotCredit
+		var err error
+		if w.table.StandbyACK != "" {
+			ack, err = w.readDualCredit(ctx, w.next-1, acked, full)
+		} else {
+			ack, err = w.readCredit(ctx, w.next-1)
+		}
 		cancel()
 		w.nextCredit = time.Now().Add(100 * time.Millisecond)
 		switch {
@@ -397,7 +428,7 @@ func (w *slotWriter) run() {
 		if len(buf) > slotPollAhead*slotInlineLimit {
 			lastBurst = time.Now()
 		}
-		size := w.frame
+		size := min(w.frame, slotMaxUploadFrame)
 		if busy < 2*slotBusyUploads && len(buf) <= wave*slotInlineLimit && !w.store.cooling() {
 			size = slotInlineLimit
 		}
@@ -428,6 +459,7 @@ type slotReader struct {
 	ch                                                     chan []byte
 	wake, ack                                              *signal.Notifier
 	credit                                                 atomic.Pointer[slotCredit]
+	delayedPolls                                           [slotReadAhead]atomic.Pointer[slotPollWait]
 	delivered, frontier, verified, activeAt, inlineThrough atomic.Int64
 	wg                                                     sync.WaitGroup
 }
@@ -440,6 +472,11 @@ type readSlot struct {
 	started time.Time
 	before  int64 // Ordered bytes at media admission, including overlapping fetches.
 	err     error
+}
+
+type slotPollWait struct {
+	seq     int64
+	reached chan struct{}
 }
 
 func newSlotReader(dir slotDirection, first []byte, writerDone <-chan struct{}) *slotReader {
@@ -473,6 +510,32 @@ func (r *slotReader) Wake() {
 
 func advance(counter *atomic.Int64, n int64) {
 	for old := counter.Load(); old < n && !counter.CompareAndSwap(old, n); old = counter.Load() {
+	}
+}
+
+// Wake only delayed lookups that the observed frontier actually reached.
+func (r *slotReader) advanceFrontier(seq int64) {
+	for old := r.frontier.Load(); old < seq; old = r.frontier.Load() {
+		if !r.frontier.CompareAndSwap(old, seq) {
+			continue
+		}
+		first := max(old+1, seq-slotReadAhead+1)
+		for offset := range seq - first + 1 {
+			entry := &r.delayedPolls[(first+offset)%slotReadAhead]
+			if poll := entry.Load(); poll != nil && poll.seq <= seq && entry.CompareAndSwap(poll, nil) {
+				close(poll.reached)
+			}
+		}
+		return
+	}
+}
+
+func waitSlotPoll(ctx context.Context, delay time.Duration, wake, reached <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	case <-wake:
+	case <-reached:
 	}
 }
 
@@ -528,11 +591,15 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 	var gapSince time.Time
 	triedHint := false
 	delay, wake := r.maxPollInterval, j.ahead.Done()
-	for first := true; ctx.Err() == nil; waitFor(ctx, time.After(delay), wake) {
+	misses := 0
+	var delayed *slotPollWait
+	var reached <-chan struct{}
+	for first := true; ctx.Err() == nil; waitSlotPoll(ctx, delay, wake, reached) {
 		head, frontier := r.head(), r.frontier.Load()
 		active := time.Since(time.Unix(0, r.activeAt.Load())) < r.eagerWindow
 		readCtx, target := search, seq // A progressing lookup survives head promotion.
-		wake, delay = j.ahead.Done(), 40*time.Millisecond
+		wake, delay, reached = j.ahead.Done(), slotPollInterval, nil
+		speculative := false
 		if !active {
 			delay = r.maxPollInterval
 		}
@@ -547,11 +614,14 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 			offset++
 			probeAt = time.Now().Add(slotStallTimeout / 12)
 		} else if !active || frontier < 0 || seq > max(frontier, head)+slotPollAhead && (!first || seq > r.inlineThrough.Load()) {
+			misses = 0
 			continue
+		} else if seq > frontier {
+			speculative = true
 		}
 		first = false // Only one speculative GET outside the ordinary polling window.
 		id := r.table.Slots[target%depth]
-		file, err := r.store.readFile(readCtx, id, "description,properties")
+		file, err := r.store.readFile(readCtx, id, "description,properties(xdrivePrev)")
 		f, ok := decodeSlot(file.Description)
 		if err == nil && ok && f.seq >= target && f.seq%depth == target%depth {
 			if p, valid := decodeSlot(file.Properties["xdrivePrev"]); valid && p.seq == f.seq-1 && p.size > slotProgressiveMax && p.size <= slotMaxFrame && len(p.data) == 0 {
@@ -564,8 +634,28 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 					advance(&r.inlineThrough, f.seq+slotReadAhead-1)
 				}
 			}
-			advance(&r.frontier, f.seq)
+			r.advanceFrontier(f.seq)
 			r.activeAt.Store(time.Now().UnixNano())
+		}
+		idle := err == errNotFound && seq < depth // First-lap files are created on first publication.
+		stale := ok && f.seq < seq && f.seq%depth == seq%depth
+		if speculative && r.frontier.Load() < seq && (idle || err == nil && (file.Description == "" || stale)) {
+			misses = min(misses+1, 3)
+			delay *= time.Duration(misses)
+			if misses > 1 {
+				if delayed == nil {
+					delayed = &slotPollWait{seq: seq, reached: make(chan struct{})}
+					entry := &r.delayedPolls[seq%slotReadAhead]
+					entry.Store(delayed)
+					defer entry.CompareAndSwap(delayed, nil)
+				}
+				reached = delayed.reached
+				if r.frontier.Load() >= seq { // The frontier may have advanced before registration.
+					delay = 0
+				}
+			}
+		} else {
+			misses = 0
 		}
 		switch {
 		case target != seq: // Probe results are evidence of a gap, never authority to read a body.
@@ -586,7 +676,6 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 				j.started = time.Time{} // Discard the stale read and return to authoritative metadata.
 			}
 		}
-		idle := err == errNotFound && seq < depth // First-lap files are created on first publication.
 		if head != seq || (err == nil || idle) && (file.Description == "" || ok) && r.frontier.Load() <= seq {
 			gapSince = time.Time{}
 		} else if gapSince.IsZero() {
@@ -599,8 +688,8 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, j *readSlot) error {
 }
 
 func (r *slotReader) run(writerDone <-chan struct{}) {
-	ctx, finish := context.WithCancel(r.ctx)
-	defer finish()
+	ctx, finish := context.WithCancelCause(r.ctx)
+	defer finish(nil)
 	defer close(r.ch)
 	r.wg.Go(func() { r.ackLoop(ctx, writerDone) })
 	width := min(slotReadAhead, len(r.table.Slots))
@@ -633,7 +722,11 @@ func (r *slotReader) run(writerDone <-chan struct{}) {
 		if j.err != nil {
 			r.fail(j.err) // A prior cancellation keeps its original cause.
 		}
-		if j.end || ctx.Err() != nil {
+		if j.end {
+			finish(errSlotPeerEnd)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		credit := *r.credit.Load()
@@ -647,8 +740,12 @@ func (r *slotReader) run(writerDone <-chan struct{}) {
 	}
 }
 
-// The sole watermark writer flushes even a partial batch when the ordered reader reaches END.
+// Ordered peer END arrives after the sender has obtained its last required credit.
 func (r *slotReader) ackLoop(live context.Context, writerDone <-chan struct{}) {
+	if r.table.StandbyACK != "" {
+		r.dualAckLoop(live, writerDone)
+		return
+	}
 	ctx := context.WithValue(r.ctx, headKey{}, true)
 	t := time.NewTicker(slotMediaAck)
 	defer t.Stop()
@@ -665,6 +762,9 @@ func (r *slotReader) ackLoop(live context.Context, writerDone <-chan struct{}) {
 		}
 		lastWrite = time.Now()
 		description, _ := json.Marshal(credit)
+		if context.Cause(live) == errSlotPeerEnd {
+			return
+		}
 		if err := r.store.writeFile(ctx, r.table.Watermark, name, driveFile{Description: string(description)}, nil, nil, nil); err != nil {
 			r.fail(errors.New("cannot publish Drive watermark").Base(err))
 			return
