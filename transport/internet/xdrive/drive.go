@@ -28,7 +28,7 @@ import (
 
 const (
 	flatSeparator       = "~"
-	driveInlineLimit    = 18 << 10 // Announcement JSON before Base64 (24,576 characters).
+	driveInlineLimit    = 5 << 10 // Announcement JSON before Base64 (6,828 characters).
 	driveMaxAnnounce    = 1 << 20
 	driveMaxInflight    = 64
 	driveMaxAttempts    = 8
@@ -703,7 +703,7 @@ func (s *driveStorage) readFrameStream(ctx context.Context, id string, f slotFra
 }
 
 func (s *driveStorage) takeIDs(ctx context.Context, depth int) ([]string, error) {
-	count := 2*(depth+1) + 1 // Both slot tables, their watermarks and the announcement.
+	count := 2*(depth+2) + 1 // Both slot tables, two watermarks per direction, and the announcement.
 	var batch struct{ IDs []string }
 	target := fmt.Sprintf("%s/generateIds?count=%d&space=%s&fields=ids", filesURL, count, s.space)
 	if err := s.getJSON(ctx, target, 256<<10, &batch, nil); err != nil {
