@@ -97,8 +97,10 @@ func TestPeriodicCreditReadsBothFilesAndBoundsWait(t *testing.T) {
 			})
 			store.pools[mediaLane] = &connPool{lanes: make([]connLane, 1)}
 			w := &slotWriter{
-				slotDirection: slotDirection{Conn: &Conn{ctx: ctx}, store: store,
-					table: slotTable{Watermark: "primary", StandbyACK: "standby"}},
+				slotDirection: slotDirection{
+					Conn: &Conn{ctx: ctx}, store: store,
+					table: slotTable{Watermark: "primary", StandbyACK: "standby"},
+				},
 				through: make([]int64, 64), next: 3, mediaSent: 2 * slotInlineLimit, window: 4 * slotInlineLimit,
 			}
 			w.acked.Store(1)
@@ -144,8 +146,10 @@ func TestAmbiguousDataPatchCanBeConfirmedByStandbyACK(t *testing.T) {
 			return nil, fmt.Errorf("unexpected path %q", req.URL.Path)
 		}
 	})
-	w := &slotWriter{slotDirection: slotDirection{Conn: &Conn{ctx: ctx}, store: store,
-		table: slotTable{Slots: []string{"unused", "data"}, Watermark: "primary", StandbyACK: "standby"}}}
+	w := &slotWriter{slotDirection: slotDirection{
+		Conn: &Conn{ctx: ctx}, store: store,
+		table: slotTable{Slots: []string{"unused", "data"}, Watermark: "primary", StandbyACK: "standby"},
+	}}
 	w.acked.Store(2)
 	if err := w.writeFrame(ctx, slotFrame{seq: 3, mode: slotInline, data: []byte("frame"), size: 5}); err != nil {
 		t.Fatalf("standby ACK did not confirm the original write: %v", err)
@@ -188,8 +192,10 @@ func TestDualACKPublishesNewProgressWhilePrimaryWriteIsOpen(t *testing.T) {
 		return ackTestReply(200, fmt.Sprintf(`{"id":%q}`, metadata.ID)), nil
 	})
 	reader := &slotReader{
-		slotDirection: slotDirection{Conn: &Conn{ctx: ctx}, store: store,
-			table: slotTable{Slots: make([]string, 64), Watermark: "primary", StandbyACK: "standby", name: "fixture"}},
+		slotDirection: slotDirection{
+			Conn: &Conn{ctx: ctx}, store: store,
+			table: slotTable{Slots: make([]string, 64), Watermark: "primary", StandbyACK: "standby", name: "fixture"},
+		},
 		ack: signal.NewNotifier(),
 	}
 	reader.credit.Store(&slotCredit{Seq: 46, mediaSeq: 46})
