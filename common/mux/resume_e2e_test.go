@@ -805,3 +805,237 @@ func TestResumeE2ESlowOldServerFallsBack(t *testing.T) {
 		t.Fatal("slow rejection suspended instead of falling back")
 	}
 }
+
+func TestV2BannedFactoryCreatesPureV1Worker(t *testing.T) {
+	tag := "v2-banned-pure-v1-test"
+	banKey := mux.V2BanKeyForTest(tag, net.DomainAddress("v1.mux.cool"))
+	mux.BanV2ForTest(banKey, time.Minute)
+	defer mux.BanV2ForTest(banKey, -time.Second)
+
+	h := &carrierHarness{disp: echoDispatcher{}}
+	defer h.closeAll()
+	policy := testResumePolicy()
+	policy.MaxStreamBuffer = 64 * 1024
+	factory := &mux.DialingWorkerFactory{
+		Proxy:       h,
+		Dialer:      stubDialerOK{},
+		Strategy:    mux.ClientStrategy{MaxConcurrency: 8},
+		Resume:      policy,
+		OutboundTag: tag,
+	}
+	worker, err := factory.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	if mux.WorkerHasGateForTest(worker) {
+		t.Fatal("v2-banned fallback worker must not construct a resume carrierGate")
+	}
+
+	appUpR, appUpW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	appDnR, appDnW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
+	})
+	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+		t.Fatal("dispatch rejected")
+	}
+	// Stream > MaxStreamBuffer (128KB > 64KB) with zero Ack frames: pure v1 must not block.
+	payload := bytes.Repeat([]byte{0x42}, 128*1024)
+	go func() {
+		for off := 0; off < len(payload); off += 16 * 1024 {
+			_ = appUpW.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(payload[off : off+16*1024])})
+		}
+	}()
+	got := readExactly(t, appDnR, len(payload), testTimeout(10*time.Second))
+	if !bytes.Equal(got, payload) {
+		t.Fatal("v1 fallback echo mismatch")
+	}
+	// Killing the carrier must close the v1 worker without suspending or redialing.
+	h.killCurrent()
+	deadline := time.Now().Add(5 * time.Second)
+	for !worker.Closed() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !worker.Closed() {
+		t.Fatal("v1 fallback worker must close on carrier drop")
+	}
+	if worker.IsSuspended() {
+		t.Fatal("v1 fallback worker must never enter suspend")
+	}
+}
+
+func TestClientWorkerCloseInterruptsReboundCarrier(t *testing.T) {
+	h := &carrierHarness{disp: echoDispatcher{}}
+	fx := newE2EFixture(t, h, stubDialerOK{}, testResumePolicy())
+	defer h.closeAll()
+	defer mux.HsResetForTest()
+
+	writeChunk(t, fx.appUpW, []byte("before-kill"))
+	if got := readExactly(t, fx.appDnR, len("before-kill"), testTimeout(5*time.Second)); string(got) != "before-kill" {
+		t.Fatalf("got %q", got)
+	}
+	h.killCurrent()
+	writeChunk(t, fx.appUpW, []byte("after-rebind"))
+	if got := readExactly(t, fx.appDnR, len("after-rebind"), testTimeout(10*time.Second)); string(got) != "after-rebind" {
+		t.Fatalf("got %q", got)
+	}
+	// Capture the rebound (2nd) carrier's ServerWorker: closing the client
+	// worker must cancel & interrupt the rebound carrier (not just carrier #1),
+	// causing the rebound ServerWorker to close promptly.
+	h.mu.Lock()
+	if len(h.servers) < 2 {
+		h.mu.Unlock()
+		t.Fatalf("expected at least 2 server workers, got %d", len(h.servers))
+	}
+	reboundSrv := h.servers[len(h.servers)-1]
+	h.mu.Unlock()
+	if err := fx.worker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reboundSrv.WaitClosed():
+	case <-time.After(3 * time.Second):
+		t.Fatal("rebound carrier was not torn down on ClientWorker.Close()")
+	}
+}
+
+func TestServerWorkerDoesNotParkOnOverRangeAckOrUnknownStatus(t *testing.T) {
+	defer mux.HsResetForTest()
+	defer mux.LiveRegResetForTest()
+
+	cases := []struct {
+		name string
+		send func(t *testing.T, w buf.Writer)
+	}{
+		{
+			name: "over-range-ack",
+			send: func(t *testing.T, w buf.Writer) {
+				pb := mux.EncodeAckForTest(mux.AckPayload{RxCount: 999, Hash: 1, HasHash: true})
+				meta := mux.FrameMetadata{SessionStatus: mux.SessionStatusAck, Option: mux.OptionData}
+				frame := buf.New()
+				if err := meta.WriteTo(frame); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := serial.WriteUint16(frame, uint16(pb.Len())); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.WriteMultiBuffer(buf.MultiBuffer{frame, pb}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unknown-status",
+			send: func(t *testing.T, w buf.Writer) {
+				meta := mux.FrameMetadata{SessionID: 1, SessionStatus: mux.SessionStatus(0x7f)}
+				frame := buf.New()
+				if err := meta.WriteTo(frame); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.WriteMultiBuffer(buf.MultiBuffer{frame}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mux.HsResetForTest()
+			upR, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+			dnR, dnW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+			defer upW.Close()
+			defer dnR.Interrupt()
+			// Drain server replies so writes don't block.
+			go func() {
+				for {
+					mb, err := dnR.ReadMultiBuffer()
+					if err != nil {
+						return
+					}
+					buf.ReleaseMulti(mb)
+				}
+			}()
+
+			sw, err := mux.NewServerWorker(context.Background(), echoDispatcher{}, &transport.Link{Reader: upR, Writer: dnW})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sw.Close()
+
+			tok, err := mux.NewToken()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Announce v2 token.
+			pb := mux.EncodeResumeForTest(mux.ResumePayload{Token: tok, Epoch: 1, RxCount: 0, HasHash: true})
+			rm := mux.FrameMetadata{SessionStatus: mux.SessionStatusResume, Option: mux.OptionData}
+			rb := buf.New()
+			_ = rm.WriteTo(rb)
+			_, _ = serial.WriteUint16(rb, uint16(pb.Len()))
+			if err := upW.WriteMultiBuffer(buf.MultiBuffer{rb, pb}); err != nil {
+				t.Fatal(err)
+			}
+			// Open a live session so parkForResume would otherwise park.
+			nm := mux.FrameMetadata{
+				SessionID:     1,
+				SessionStatus: mux.SessionStatusNew,
+				Target:        net.TCPDestination(net.DomainAddress("example.com"), 80),
+			}
+			nb := buf.New()
+			_ = nm.WriteTo(nb)
+			if err := upW.WriteMultiBuffer(buf.MultiBuffer{nb}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+
+			// Trigger non-parkable protocol/validation error.
+			tc.send(t, upW)
+
+			select {
+			case <-sw.WaitClosed():
+			case <-time.After(3 * time.Second):
+				t.Fatal("server worker did not fail closed")
+			}
+			if _, _, _, _, ok := mux.HsPeekForTest(tok); ok {
+				t.Fatal("server worker must fail closed, not park on protocol/validation error")
+			}
+		})
+	}
+}
+
+func TestClientRejectsOverRangeAck(t *testing.T) {
+	downR, downW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	upR, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	defer downW.Close()
+	defer upR.Interrupt()
+	worker, err := mux.NewClientWorkerWithResume(
+		transport.Link{Reader: downR, Writer: upW},
+		mux.ClientStrategy{MaxConcurrency: 8},
+		mux.DefaultResumePolicy(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+
+	pb := mux.EncodeAckForTest(mux.AckPayload{RxCount: 42, Hash: 1, HasHash: true})
+	meta := mux.FrameMetadata{SessionStatus: mux.SessionStatusAck, Option: mux.OptionData}
+	frame := buf.New()
+	if err := meta.WriteTo(frame); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serial.WriteUint16(frame, uint16(pb.Len())); err != nil {
+		t.Fatal(err)
+	}
+	if err := downW.WriteMultiBuffer(buf.MultiBuffer{frame, pb}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-worker.WaitClosed():
+	case <-time.After(3 * time.Second):
+		t.Fatal("client worker must fail closed on over-range Ack")
+	}
+}

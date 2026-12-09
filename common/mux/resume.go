@@ -27,6 +27,7 @@ package mux
 
 import (
 	"crypto/rand"
+	goerrors "errors"
 	"sync"
 	"time"
 
@@ -40,10 +41,24 @@ const (
 	SessionStatusAck    SessionStatus = 0x06
 )
 
-// DiscardTombstone marks a reset stream's retained sequence slots whose
-// payload was dropped. The slot count is preserved so cumulative counters
-// stay aligned; the peer replays a discard instead of data.
-const DiscardTombstone = true
+// noParkError marks a protocol, validation, or content-drift error on the
+// server that must fail closed rather than parking the worker for rebind.
+type noParkError struct{ err error }
+
+func (e *noParkError) Error() string { return e.err.Error() }
+func (e *noParkError) Unwrap() error { return e.err }
+
+func nonParkable(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &noParkError{err: err}
+}
+
+func isNonParkable(err error) bool {
+	var npe *noParkError
+	return goerrors.As(err, &npe)
+}
 
 // ResumePolicy configures opt-in session resume. Zero value = disabled.
 type ResumePolicy struct {
@@ -139,9 +154,11 @@ func (w *ServerWorker) tokenString() string { return tokenString(w.resumeToken) 
 
 // validateRebind guards adoption of a parked worker: epochs must advance
 // (replays/duplicates rejected), the peer may not claim more than we sent,
-// and the rebind must carry the same user the park was bound to.
+// and the rebind must carry the exact same user identity the park was bound
+// to (empty matches empty only for anonymous inbounds, never an authenticated
+// user).
 func validateRebind(entryTx, entryEpoch uint64, entryUser string, rp ResumePayload, user string) error {
-	if entryUser != "" && user != "" && entryUser != user {
+	if entryUser != user {
 		return errors.New("resume user mismatch")
 	}
 	if rp.Epoch <= entryEpoch {

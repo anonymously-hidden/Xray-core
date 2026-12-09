@@ -252,21 +252,35 @@ var janitorOnce sync.Once
 // Rule: never hold liveRegMu while acquiring a worker rsMu (register and
 // unregister take liveRegMu leaf-style; find snapshots the pointer and
 // releases before touching the worker).
+type liveEntry struct {
+	w     *ServerWorker
+	epoch uint64
+	user  string
+}
+
 var (
 	liveRegMu sync.Mutex
-	liveReg   = make(map[[16]byte]*ServerWorker)
+	liveReg   = make(map[[16]byte]liveEntry)
 )
 
-func liveRegPut(token [16]byte, w *ServerWorker) {
+// liveRegPut registers a live worker for token unless another still-live
+// worker already owns the token with a different user or an equal/newer epoch.
+// Only touches liveRegMu and atomic worker flags (never worker rsMu).
+func liveRegPut(token [16]byte, w *ServerWorker, epoch uint64, user string) {
 	liveRegMu.Lock()
 	defer liveRegMu.Unlock()
-	liveReg[token] = w
+	if cur, ok := liveReg[token]; ok && cur.w != w && !cur.w.parkOnce.Load() && !cur.w.Closed() {
+		if cur.user != user || epoch <= cur.epoch {
+			return
+		}
+	}
+	liveReg[token] = liveEntry{w: w, epoch: epoch, user: user}
 }
 
 func liveRegFind(token [16]byte) *ServerWorker {
 	liveRegMu.Lock()
 	defer liveRegMu.Unlock()
-	return liveReg[token]
+	return liveReg[token].w
 }
 
 // liveRegRemove unregisters only if the mapping still points at w: a
@@ -274,7 +288,7 @@ func liveRegFind(token [16]byte) *ServerWorker {
 func liveRegRemove(token [16]byte, w *ServerWorker) {
 	liveRegMu.Lock()
 	defer liveRegMu.Unlock()
-	if liveReg[token] == w {
+	if cur, ok := liveReg[token]; ok && cur.w == w {
 		delete(liveReg, token)
 	}
 }

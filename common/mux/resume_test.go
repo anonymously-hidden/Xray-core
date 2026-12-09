@@ -269,6 +269,12 @@ func TestValidateRebindMatrix(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "mismatch") {
 		t.Fatal("wrong error for user mismatch:", err)
 	}
+	if err := mux.ValidateRebindForTest(10, 5, "a", base, ""); err == nil {
+		t.Fatal("anonymous inbound must not adopt authenticated user")
+	}
+	if err := mux.ValidateRebindForTest(10, 5, "", base, "a"); err == nil {
+		t.Fatal("authenticated inbound must not adopt anonymous park")
+	}
 }
 
 func TestHalfOpenTrippedMatrix(t *testing.T) {
@@ -1036,6 +1042,200 @@ func TestClientReadLoopExitsAfterRealSwap(t *testing.T) {
 	}
 	if gotMeta.SessionID != 1 || gotMeta.SessionStatus != mux.SessionStatusKeep {
 		t.Fatalf("preserved frame = sid %d status %d, want sid 1 Keep", gotMeta.SessionID, gotMeta.SessionStatus)
+	}
+}
+
+type blockingCarrierForTest struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingCarrierForTest) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return nil
+}
+
+func TestGateFlushStaleEpochDoesNotAckOrUnsuspend(t *testing.T) {
+	done := make(chan struct{})
+	defer close(done)
+	c1 := &flakyCarrierForTest{}
+	g := mux.NewGateForTest(c1, done, mux.DefaultResumePolicy())
+	for i := 1; i <= 3; i++ {
+		mb := countedFrameBytesForTest(t, 1, mux.SessionStatusKeep, "frame")
+		if err := g.WriteMultiBuffer(mb); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mux.GateSuspendForTest(g, true)
+	blk := &blockingCarrierForTest{entered: make(chan struct{}), release: make(chan struct{})}
+	mux.GateSwapTargetForTest(g, blk)
+	ep1 := mux.GateTargetEpochForTest(g)
+
+	flushErr := make(chan error, 1)
+	go func() {
+		flushErr <- mux.GateFlushSinceEpochForTest(g, 0, ep1)
+	}()
+	<-blk.entered
+	// Superseding carrier swap bumps targetEpoch while flush is mid-flight.
+	c2 := &flakyCarrierForTest{}
+	mux.GateSwapTargetForTest(g, c2)
+	close(blk.release)
+
+	if err := <-flushErr; err == nil {
+		t.Fatal("epoch-aborted flush must return an error, not nil")
+	}
+	if mux.GateAckAndUnsuspendForTest(g, ep1, 3) {
+		t.Fatal("stale epoch must not ack or unsuspend")
+	}
+	if !mux.GateIsSuspendedForTest(g) {
+		t.Fatal("gate must remain suspended after stale flush abort")
+	}
+	if g.UnackedBytes() == 0 {
+		t.Fatal("stale epoch must not free retained frames")
+	}
+}
+
+func TestGateSwapDoneWakesReserveWaiter(t *testing.T) {
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	policy := mux.DefaultResumePolicy()
+	policy.MaxWorkerBuffer = 16
+	carrier := &flakyCarrierForTest{}
+	g := mux.NewGateForTest(carrier, done1, policy)
+
+	res := make(chan error, 1)
+	go func() {
+		mb := countedFrameBytesForTest(t, 1, mux.SessionStatusNew, "payload-exceeds-16-bytes-easily")
+		res <- g.WriteMultiBuffer(mb)
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	// Swap done onto done2 without closing done1, then close done2.
+	mux.GateSwapDoneForTest(g, done2)
+	close(done2)
+	select {
+	case err := <-res:
+		if err == nil {
+			t.Fatal("expected error after swapped done closed")
+		}
+	case <-time.After(3 * time.Second):
+		close(done1)
+		t.Fatal("cap-blocked reserve leaked after swapDone + close(done2)")
+	}
+}
+
+func TestGateZeroPolicyDefaultsAndCompaction(t *testing.T) {
+	done := make(chan struct{})
+	defer close(done)
+	carrier := &flakyCarrierForTest{}
+	// Zero buffer caps with Enabled:true must fall back to defaults instead of deadlocking.
+	g := mux.NewGateForTest(carrier, done, mux.ResumePolicy{Enabled: true})
+	for i := 1; i <= 400; i++ {
+		mb := countedFrameBytesForTest(t, 1, mux.SessionStatusKeep, "x")
+		if err := g.WriteMultiBuffer(mb); err != nil {
+			t.Fatalf("write %d failed: %v", i, err)
+		}
+		if i%50 == 0 {
+			tipSeq, tip, _, _ := mux.GateHashStateForTest(g)
+			if ok, drift := mux.GateVerifyRxHashForTest(g, tipSeq, tip); !ok || drift {
+				t.Fatalf("hash verify failed at %d: ok=%v drift=%v", i, ok, drift)
+			}
+			mux.GateAckForTest(g, uint64(i))
+		}
+	}
+	if g.UnackedBytes() != 0 {
+		t.Fatalf("expected 0 unacked bytes, got %d", g.UnackedBytes())
+	}
+	if c := mux.GateFramesCapForTest(g); c > 256 {
+		t.Fatalf("retained slice backing array was not compacted: cap=%d", c)
+	}
+}
+
+func TestSessionCloseConcurrentWithReparent(t *testing.T) {
+	src := mux.NewSessionManager()
+	dst := mux.NewSessionManager()
+	strat := &mux.ClientStrategy{MaxConcurrency: 128}
+	const n = 64
+	sessions := make([]*mux.Session, 0, n)
+	for i := 0; i < n; i++ {
+		r, w := pipe.New(pipe.WithSizeLimit(1024))
+		sessions = append(sessions, src.Allocate(strat, r, w))
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		src.Reparent(dst)
+	}()
+	for _, s := range sessions {
+		wg.Add(1)
+		go func(sess *mux.Session) {
+			defer wg.Done()
+			_ = sess.Close(false)
+		}(s)
+	}
+	wg.Wait()
+
+	if got := src.Size(); got != 0 {
+		t.Fatalf("src manager leaked %d sessions", got)
+	}
+	if got := dst.Size(); got != 0 {
+		t.Fatalf("dst manager leaked %d zombie sessions", got)
+	}
+
+	// Verify Reparent updates dst.Count() so idle reaping tracks adopted sessions.
+	src2 := mux.NewSessionManager()
+	dst2 := mux.NewSessionManager()
+	r2, w2 := pipe.New(pipe.WithSizeLimit(1024))
+	s1 := src2.Allocate(strat, r2, w2)
+	src2.Reparent(dst2)
+	if dst2.Count() == 0 {
+		t.Fatal("Reparent must update dst.Count()")
+	}
+	_ = s1.Close(false)
+}
+
+func TestLiveRegRejectsClobberByWrongUserOrOlderEpoch(t *testing.T) {
+	defer mux.LiveRegResetForTest()
+	tok, err := mux.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, w1 := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	r2, w2 := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	defer w1.Close()
+	defer w2.Close()
+
+	sw1, err := mux.NewServerWorker(context.Background(), nil, &transport.Link{Reader: r1, Writer: w1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sw1.Close()
+	sw2, err := mux.NewServerWorker(context.Background(), nil, &transport.Link{Reader: r2, Writer: w2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sw2.Close()
+
+	mux.LiveRegPutForTest(tok, sw1, 10, "alice")
+	// Wrong user must not clobber active worker.
+	mux.LiveRegPutForTest(tok, sw2, 20, "bob")
+	if got := mux.LiveRegFindForTest(tok); got != sw1 {
+		t.Fatal("wrong-user worker clobbered liveReg entry")
+	}
+	// Equal/older epoch for same user must not clobber active worker.
+	mux.LiveRegPutForTest(tok, sw2, 10, "alice")
+	if got := mux.LiveRegFindForTest(tok); got != sw1 {
+		t.Fatal("stale-epoch worker clobbered liveReg entry")
+	}
+	// Strictly newer epoch for same user may take over.
+	mux.LiveRegPutForTest(tok, sw2, 11, "alice")
+	if got := mux.LiveRegFindForTest(tok); got != sw2 {
+		t.Fatal("newer-epoch same-user worker failed to take over liveReg entry")
 	}
 }
 

@@ -73,6 +73,10 @@ func parseMetaPrefix(b []byte) (status SessionStatus, opt bitmask.Byte, metaLen 
 	return status, opt, metaLen, netByte, hasNet, true
 }
 
+// errStaleEpoch signals that a newer target replaced the carrier while
+// flushSince was executing: callers must not ack or unsuspend on it.
+var errStaleEpoch = errors.New("stale carrier epoch")
+
 type storedFrame struct {
 	seq      uint64
 	sid      uint16
@@ -100,7 +104,6 @@ type carrierGate struct {
 
 	tx          Counter
 	frames      []storedFrame
-	baseSeq     uint64
 	storedByte  int64
 	streamBytes map[uint16]int64
 	// lastFlushMax/lastFlushEpoch record the newest completed flush:
@@ -142,11 +145,15 @@ type carrierGate struct {
 	// Diagnostic only (muxtrace attribution).
 	dir string
 
-	ackCh       chan struct{}
-	resumeCh    chan struct{}
-	pendingAck  uint64
-	pendingHash uint64
-	hasPending  bool
+	ackCh          chan struct{}
+	resumeCh       chan struct{}
+	pendingAck     uint64
+	pendingHash    uint64
+	hasPending     bool
+	ackEmitRunning bool
+	ackEmitPending bool
+	ackEmitRx      uint64
+	ackEmitHash    uint64
 
 	ackRecvMu   sync.Mutex
 	lastAckTime time.Time
@@ -155,6 +162,14 @@ type carrierGate struct {
 func newCarrierGate(target buf.Writer, done <-chan struct{}, policy ResumePolicy) *carrierGate {
 	if !policy.Enabled {
 		policy = DisabledPolicy()
+	} else {
+		def := DefaultResumePolicy()
+		if policy.MaxStreamBuffer <= 0 {
+			policy.MaxStreamBuffer = def.MaxStreamBuffer
+		}
+		if policy.MaxWorkerBuffer <= 0 {
+			policy.MaxWorkerBuffer = def.MaxWorkerBuffer
+		}
 	}
 	return &carrierGate{
 		target:      target,
@@ -187,12 +202,31 @@ func (g *carrierGate) notifyResume() {
 }
 
 // swapDone repoints the lifetime channel (rebind adopts the gate onto a
-// token-scoped done). Callers must ensure no waiter selects on a stale
-// channel: all wait loops below re-capture under mu every iteration.
+// token-scoped done) and broadcasts ackCh/resumeCh so any waiter already
+// blocked in reserve or waitResume immediately re-captures the new done.
 func (g *carrierGate) swapDone(done <-chan struct{}) {
 	g.mu.Lock()
 	g.done = done
+	close(g.ackCh)
+	g.ackCh = make(chan struct{})
+	close(g.resumeCh)
+	g.resumeCh = make(chan struct{})
 	g.mu.Unlock()
+}
+
+// isSuspended reports whether forwarding is currently parked.
+func (g *carrierGate) isSuspended() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.suspended
+}
+
+// touchAckTime refreshes the half-open clock (used on Ack arrival and
+// server adopt so a fresh carrier gets a full AckTimeout window).
+func (g *carrierGate) touchAckTime() {
+	g.ackRecvMu.Lock()
+	g.lastAckTime = time.Now()
+	g.ackRecvMu.Unlock()
 }
 
 // TxCount returns frames assigned so far. Unacked = TxCount - ackedUpTo.
@@ -206,9 +240,14 @@ func (g *carrierGate) UnackedBytes() int64 {
 }
 
 // setSuspended parks forwarding; queued bytes stay stored for replay.
+// Suspending also bumps targetEpoch so any in-flight flushSinceEpoch from
+// a dying carrier aborts instead of unsuspending on the dead carrier.
 func (g *carrierGate) setSuspended(s bool) {
 	g.mu.Lock()
 	g.suspended = s
+	if s {
+		g.targetEpoch.Add(1)
+	}
 	g.mu.Unlock()
 	if !s {
 		g.notifyResume()
@@ -217,11 +256,12 @@ func (g *carrierGate) setSuspended(s bool) {
 
 // swapTarget repoints the carrier pipe (rebind/adopt) and retires any
 // flush still aimed at the old target: it aborts on the epoch check.
-func (g *carrierGate) swapTarget(t buf.Writer) {
+func (g *carrierGate) swapTarget(t buf.Writer) uint64 {
 	g.mu.Lock()
 	g.target = t
+	ep := g.targetEpoch.Add(1)
 	g.mu.Unlock()
-	g.targetEpoch.Add(1)
+	return ep
 }
 
 // gateLabel returns the worker token label for trace lines.
@@ -239,25 +279,94 @@ func (g *carrierGate) SetLabel(s string) {
 	g.label.Store(s)
 }
 
+// ackLocked frees retained frames up to n (cumulative). Caller holds g.mu.
+func (g *carrierGate) ackLocked(n uint64) {
+	popped := 0
+	for popped < len(g.frames) && g.frames[popped].seq <= n {
+		f := &g.frames[popped]
+		g.hashBase, g.hashBaseSeq = f.h, f.seq
+		g.storedByte -= int64(len(f.raw))
+		g.streamBytes[f.sid] -= int64(len(f.raw))
+		if g.streamBytes[f.sid] <= 0 {
+			delete(g.streamBytes, f.sid)
+		}
+		f.raw = nil
+		popped++
+	}
+	if popped > 0 {
+		rem := len(g.frames) - popped
+		if rem == 0 {
+			if cap(g.frames) > 256 {
+				g.frames = nil
+			} else {
+				g.frames = g.frames[:0]
+			}
+		} else {
+			copy(g.frames, g.frames[popped:])
+			clear(g.frames[rem:])
+			g.frames = g.frames[:rem]
+			if cap(g.frames) > 256 && rem*4 < cap(g.frames) {
+				compacted := make([]storedFrame, rem, rem*2)
+				copy(compacted, g.frames)
+				g.frames = compacted
+			}
+		}
+	}
+}
+
 // ack frees retained frames up to n (cumulative) and unblocks writers.
 func (g *carrierGate) ack(n uint64) {
 	g.mu.Lock()
-	for len(g.frames) > 0 && g.frames[0].seq <= n {
-		g.hashBase, g.hashBaseSeq = g.frames[0].h, g.frames[0].seq
-		g.storedByte -= int64(len(g.frames[0].raw))
-		g.streamBytes[g.frames[0].sid] -= int64(len(g.frames[0].raw))
-		if g.streamBytes[g.frames[0].sid] <= 0 {
-			delete(g.streamBytes, g.frames[0].sid)
-		}
-		g.frames[0].raw = nil
-		g.frames = g.frames[1:]
-		g.baseSeq++
-	}
+	g.ackLocked(n)
 	g.mu.Unlock()
-	g.ackRecvMu.Lock()
-	g.lastAckTime = time.Now()
-	g.ackRecvMu.Unlock()
+	g.touchAckTime()
 	g.notifyAck()
+}
+
+// ackAndUnsuspend atomically frees retained frames up to n and unsuspends
+// forwarding iff g.targetEpoch still matches expectedEpoch. Returns false if
+// a superseding suspend/swap already retired this episode.
+func (g *carrierGate) ackAndUnsuspend(expectedEpoch, n uint64) bool {
+	g.mu.Lock()
+	if g.targetEpoch.Load() != expectedEpoch {
+		g.mu.Unlock()
+		return false
+	}
+	g.ackLocked(n)
+	g.suspended = false
+	close(g.ackCh)
+	g.ackCh = make(chan struct{})
+	close(g.resumeCh)
+	g.resumeCh = make(chan struct{})
+	g.mu.Unlock()
+	g.touchAckTime()
+	return true
+}
+
+// frameAtLocked returns the retained frame with the given seq in O(1) time
+// (retained seqs are strictly contiguous), falling back to a scan if ever
+// non-contiguous. Caller holds g.mu.
+func (g *carrierGate) frameAtLocked(seq uint64) (*storedFrame, bool) {
+	if len(g.frames) == 0 {
+		return nil, false
+	}
+	first := g.frames[0].seq
+	if seq < first {
+		return nil, false
+	}
+	idx := seq - first
+	if idx < uint64(len(g.frames)) && g.frames[idx].seq == seq {
+		return &g.frames[idx], true
+	}
+	for i := range g.frames {
+		if g.frames[i].seq == seq {
+			return &g.frames[i], true
+		}
+		if g.frames[i].seq > seq {
+			break
+		}
+	}
+	return nil, false
 }
 
 // verifyRxHash checks a peer's (rx, hash) tip against sent history: an
@@ -271,13 +380,8 @@ func (g *carrierGate) verifyRxHash(rx, h uint64) (ok bool, drift bool, local uin
 	if rx == g.hashBaseSeq {
 		return true, h != g.hashBase, g.hashBase
 	}
-	for _, f := range g.frames {
-		if f.seq == rx {
-			return true, f.h != h, f.h
-		}
-		if f.seq > rx {
-			break
-		}
+	if f, found := g.frameAtLocked(rx); found {
+		return true, f.h != h, f.h
 	}
 	return false, false, 0
 }
@@ -512,12 +616,10 @@ func (g *carrierGate) retain(mb buf.MultiBuffer, need int64, sid uint16) (seq ui
 func (g *carrierGate) rawCopyOf(seq uint64) ([]byte, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for _, f := range g.frames {
-		if f.seq == seq {
-			cp := make([]byte, len(f.raw))
-			copy(cp, f.raw)
-			return cp, true
-		}
+	if f, ok := g.frameAtLocked(seq); ok {
+		cp := make([]byte, len(f.raw))
+		copy(cp, f.raw)
+		return cp, true
 	}
 	return nil, false
 }
@@ -583,9 +685,13 @@ func (g *carrierGate) forwardUncounted(mb buf.MultiBuffer) error {
 	return target.WriteMultiBuffer(mb)
 }
 
-// writeAckFrame emits Ack{rx, hash} live or records it for the rebind
-// flush. Count and tip travel together (same instant) so the sender
-// never verifies a count against a tip that has moved past it.
+// writeAck schedules Ack{rx, hash} asynchronously on a single coalescing
+// emitter when live, or records it for the rebind flush while suspended.
+// Running the pipe write off the reader loop prevents bidirectional
+// full-pipe deadlocks where both peers block in maybeSendAck -> writeAck
+// while their outbound pipes wait for the peer's reader to drain.
+// Count and tip travel together (same instant) so the sender never
+// verifies a count against a tip that has moved past it.
 func (g *carrierGate) writeAck(rx, h uint64) {
 	g.mu.Lock()
 	if g.isDoneLocked() {
@@ -601,12 +707,55 @@ func (g *carrierGate) writeAck(rx, h uint64) {
 		g.mu.Unlock()
 		return
 	}
-	target := g.target
+	if !g.ackEmitPending || rx >= g.ackEmitRx {
+		g.ackEmitRx = rx
+		g.ackEmitHash = h
+		g.ackEmitPending = true
+	}
+	if !g.ackEmitRunning {
+		g.ackEmitRunning = true
+		go g.drainAckEmit()
+	}
 	g.mu.Unlock()
-	meta := FrameMetadata{SessionStatus: SessionStatusAck}
-	meta.Option.Set(OptionData)
-	payload := encodeAck(AckPayload{RxCount: rx, Hash: h, HasHash: true})
-	_ = writeMetaWithFrame(target, meta, buf.MultiBuffer{payload})
+}
+
+func (g *carrierGate) drainAckEmit() {
+	for {
+		g.mu.Lock()
+		if g.isDoneLocked() || !g.ackEmitPending {
+			g.ackEmitRunning = false
+			g.mu.Unlock()
+			return
+		}
+		if g.suspended {
+			if !g.hasPending || g.ackEmitRx > g.pendingAck {
+				g.pendingAck = g.ackEmitRx
+				g.pendingHash = g.ackEmitHash
+				g.hasPending = true
+			}
+			g.ackEmitPending = false
+			g.ackEmitRunning = false
+			g.mu.Unlock()
+			return
+		}
+		rx, h := g.ackEmitRx, g.ackEmitHash
+		g.ackEmitPending = false
+		target := g.target
+		g.mu.Unlock()
+
+		meta := FrameMetadata{SessionStatus: SessionStatusAck}
+		meta.Option.Set(OptionData)
+		payload := encodeAck(AckPayload{RxCount: rx, Hash: h, HasHash: true})
+		if err := writeMetaWithFrame(target, meta, buf.MultiBuffer{payload}); err != nil {
+			g.mu.Lock()
+			if g.suspended && (!g.hasPending || rx > g.pendingAck) {
+				g.pendingAck = rx
+				g.pendingHash = h
+				g.hasPending = true
+			}
+			g.mu.Unlock()
+		}
+	}
 }
 
 // flushSince writes pending Ack then retained frames with seq > peerRx.
@@ -617,6 +766,10 @@ func (g *carrierGate) writeAck(rx, h uint64) {
 // still-blocked previous-episode flush can't write into the new target
 // while the next flush runs; the superseding flush re-covers the tail.
 func (g *carrierGate) flushSince(peerRx uint64) error {
+	return g.flushSinceEpoch(peerRx, g.targetEpoch.Load())
+}
+
+func (g *carrierGate) flushSinceEpoch(peerRx, expectedEpoch uint64) error {
 	g.flushMu.Lock()
 	defer g.flushMu.Unlock()
 	if n := g.activeFlush.Add(1); n > 1 {
@@ -624,8 +777,15 @@ func (g *carrierGate) flushSince(peerRx uint64) error {
 	}
 	defer g.activeFlush.Add(-1)
 	id := g.flushID.Add(1)
-	epoch := g.targetEpoch.Load()
+	epoch := expectedEpoch
+	if g.targetEpoch.Load() != epoch {
+		return errStaleEpoch
+	}
 	g.mu.Lock()
+	if g.targetEpoch.Load() != epoch {
+		g.mu.Unlock()
+		return errStaleEpoch
+	}
 	var ackToSend, ackHashToSend uint64
 	hasAck := g.hasPending
 	if hasAck {
@@ -652,17 +812,34 @@ func (g *carrierGate) flushSince(peerRx uint64) error {
 	g.mu.Unlock()
 	errors.LogInfo(context.Background(), "mux resume: flush#", id, " ", g.gateLabel(), " peerRx ", peerRx, " fromSeq ", low+1, " toSeq ", maxSent, " frames ", len(frames))
 	traceLogFlush(id, g.gateLabel(), fseqs)
+	restorePendingAck := func() {
+		if !hasAck {
+			return
+		}
+		g.mu.Lock()
+		if !g.hasPending || ackToSend > g.pendingAck {
+			g.pendingAck = ackToSend
+			g.pendingHash = ackHashToSend
+			g.hasPending = true
+		}
+		g.mu.Unlock()
+	}
 	if hasAck {
+		if g.targetEpoch.Load() != epoch {
+			restorePendingAck()
+			return errStaleEpoch
+		}
 		meta := FrameMetadata{SessionStatus: SessionStatusAck}
 		meta.Option.Set(OptionData)
 		payload := encodeAck(AckPayload{RxCount: ackToSend, Hash: ackHashToSend, HasHash: true})
 		if err := writeMetaWithFrame(target, meta, buf.MultiBuffer{payload}); err != nil {
+			restorePendingAck()
 			return err
 		}
 	}
 	for i, raw := range frames {
 		if g.targetEpoch.Load() != epoch {
-			break
+			return errStaleEpoch
 		}
 		if err := target.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(raw)}); err != nil {
 			return err
@@ -670,6 +847,10 @@ func (g *carrierGate) flushSince(peerRx uint64) error {
 		traceWriteCount(epoch, fseqs[i])
 	}
 	g.mu.Lock()
+	if g.targetEpoch.Load() != epoch {
+		g.mu.Unlock()
+		return errStaleEpoch
+	}
 	g.lastFlushMax, g.lastFlushEpoch = maxSent, epoch
 	g.mu.Unlock()
 	return nil

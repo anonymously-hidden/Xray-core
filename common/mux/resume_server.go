@@ -80,7 +80,7 @@ func liveStaleFor(lw *ServerWorker, rp ResumePayload, user string) bool {
 	if u == "" {
 		u = lw.localUser
 	}
-	return u == "" || user == "" || u == user
+	return u == user
 }
 
 // adoptEntry rebinds a validated handover entry onto this worker: table,
@@ -106,7 +106,7 @@ func (w *ServerWorker) adoptEntry(rp ResumePayload, entry *suspendedWorker) erro
 			if ok, drift, local := g.verifyRxHash(rp.RxCount, rp.Hash); drift {
 				errors.LogWarning(context.Background(), "mux resume: RESUME DRIFT token ", tokenString(rp.Token), " rx ", rp.RxCount, " peer ", rp.Hash, " local ", local)
 				closeEntry(entry)
-				return errors.New("resume content drift")
+				return nonParkable(errors.New("resume content drift"))
 			} else if !ok {
 				errors.LogInfo(context.Background(), "mux resume: hash outside retained window, skipping drift check")
 			}
@@ -117,10 +117,11 @@ func (w *ServerWorker) adoptEntry(rp ResumePayload, entry *suspendedWorker) erro
 	traceLogRecv("adopt", entry.rx)
 	traceLogSendWindow("adopt", rp.RxCount)
 	traceDumpAdopt("", entry.rx, rp.RxCount)
+	var flushEpoch uint64
 	w.rsMu.Lock()
 	if entry.gate != nil {
 		w.gate.Store(entry.gate)
-		entry.gate.swapTarget(w.link.Writer)
+		flushEpoch = entry.gate.swapTarget(w.link.Writer)
 		if entry.done != nil {
 			entry.gate.swapDone(entry.done.wait())
 		}
@@ -130,13 +131,14 @@ func (w *ServerWorker) adoptEntry(rp ResumePayload, entry *suspendedWorker) erro
 	w.resumeHasToken = true
 	w.resumeUser = entry.user
 	w.resumeDone = entry.done
-	liveRegPut(rp.Token, w)
+	liveRegPut(rp.Token, w, rp.Epoch, entry.user)
 	if w.gate.Load() == nil {
 		g := newCarrierGate(w.link.Writer, w.done.Wait(), DefaultResumePolicy())
 		g.dir = "down"
 		if w.resumeDone != nil {
 			g.swapDone(w.resumeDone.wait())
 		}
+		flushEpoch = g.targetEpoch.Load()
 		w.gate.Store(g)
 	}
 	w.rsMu.Unlock()
@@ -146,7 +148,10 @@ func (w *ServerWorker) adoptEntry(rp ResumePayload, entry *suspendedWorker) erro
 	// Re-arm onto this worker: the adopted gate still points at the
 	// parking worker's park callback (a no-op on its empty manager),
 	// which would leave write errors spinning instead of parking.
+	// Refresh the half-open clock before starting watchHalfOpen so a long
+	// park+replay window doesn't trip the detector on the fresh carrier.
 	if g := w.gate.Load(); g != nil {
+		g.touchAckTime()
 		g.setOnCarrierError(func() {
 			w.parkForResume(context.Background())
 		})
@@ -172,20 +177,19 @@ func (w *ServerWorker) adoptEntry(rp ResumePayload, entry *suspendedWorker) erro
 	go func() {
 		if g := w.gate.Load(); g != nil {
 			sent := g.TxCount()
-			if err := g.flushSince(rp.RxCount); err != nil {
+			if err := g.flushSinceEpoch(rp.RxCount, flushEpoch); err != nil {
 				errors.LogInfoInner(context.Background(), err, "mux resume: rebind flush failed")
 				return
 			}
-			// Free what the peer confirms and advance the ack
-			// clock: retention would otherwise pin memory and the
-			// half-open detector would re-trip right after rebind.
-			g.ack(rp.RxCount)
+			// Free what the peer confirms, advance the ack clock, and
+			// unsuspend atomically only if our target epoch is still live.
+			if !g.ackAndUnsuspend(flushEpoch, rp.RxCount) {
+				errors.LogInfo(context.Background(), "mux resume: stale rebind flush skipped unsuspend token ", tokenString(rp.Token), " epoch ", rp.Epoch)
+				return
+			}
 			if sent > rp.RxCount {
 				replayed = int(sent - rp.RxCount)
 			}
-		}
-		if g := w.gate.Load(); g != nil {
-			g.setSuspended(false)
 		}
 		errors.LogInfo(context.Background(), "mux resume: adopted token ", tokenString(rp.Token), " epoch ", rp.Epoch, " replayed ", replayed, " frames")
 	}()
@@ -196,21 +200,19 @@ func (w *ServerWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 	if !meta.Option.Has(OptionData) {
 		return nil
 	}
-	mb, err := readFullFrame(NewStreamReader(reader))
+	raw, err := readControlFrame(reader)
 	if err != nil {
+		if err == errFrameTooLarge {
+			return nonParkable(err)
+		}
 		return err
 	}
-	defer buf.ReleaseMulti(mb)
-	var raw []byte
-	for _, b := range mb {
-		raw = append(raw, b.Bytes()...)
-	}
 	if len(raw) < minResumePayloadLen {
-		return errors.New("short resume payload")
+		return nonParkable(errors.New("short resume payload"))
 	}
 	rp, err := decodeResume(raw)
 	if err != nil {
-		return err
+		return nonParkable(err)
 	}
 
 	// Rebind takes precedence over announce: a fresh carrier bearing a
@@ -220,7 +222,7 @@ func (w *ServerWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 		return validateRebind(e.tx, e.epoch, e.user, rp, w.localUser)
 	})
 	if err != nil {
-		return err
+		return nonParkable(err)
 	}
 	if found {
 		return w.adoptEntry(rp, entry)
@@ -237,7 +239,7 @@ func (w *ServerWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 			return validateRebind(e.tx, e.epoch, e.user, rp, w.localUser)
 		})
 		if err != nil {
-			return err
+			return nonParkable(err)
 		}
 		if found {
 			errors.LogInfo(context.Background(), "mux resume: force-parked stale carrier for token ", tokenString(rp.Token), " epoch ", rp.Epoch)
@@ -253,7 +255,7 @@ func (w *ServerWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 	w.resumeEpoch = rp.Epoch
 	w.resumeHasToken = true
 	w.resumeUser = w.localUser
-	liveRegPut(rp.Token, w)
+	liveRegPut(rp.Token, w, rp.Epoch, w.localUser)
 	if w.gate.Load() == nil {
 		g := newCarrierGate(w.link.Writer, w.done.Wait(), DefaultResumePolicy())
 		g.dir = "down"
@@ -286,28 +288,30 @@ func (w *ServerWorker) handleStatusAck(meta *FrameMetadata, reader *buf.Buffered
 	if !meta.Option.Has(OptionData) {
 		return nil
 	}
-	mb, err := readFullFrame(NewStreamReader(reader))
+	raw, err := readControlFrame(reader)
 	if err != nil {
+		if err == errFrameTooLarge {
+			return nonParkable(err)
+		}
 		return err
 	}
-	defer buf.ReleaseMulti(mb)
-	var raw []byte
-	for _, b := range mb {
-		raw = append(raw, b.Bytes()...)
-	}
 	if len(raw) < minAckPayloadLen {
-		return errors.New("short ack payload")
+		return nonParkable(errors.New("short ack payload"))
 	}
 	ap, err := decodeAck(raw)
 	if err != nil {
-		return err
+		return nonParkable(err)
 	}
 	if g := w.gate.Load(); g != nil {
+		if ap.RxCount > g.TxCount() {
+			errors.LogWarning(context.Background(), "mux resume: ack count beyond sent token ", w.tokenString(), " rx ", ap.RxCount, " tx ", g.TxCount())
+			return nonParkable(errors.New("ack count beyond sent"))
+		}
 		g.ack(ap.RxCount)
 		if ap.HasHash {
 			if ok, drift, local := g.verifyRxHash(ap.RxCount, ap.Hash); drift {
 				errors.LogWarning(context.Background(), "mux resume: RESUME DRIFT token ", w.tokenString(), " rx ", ap.RxCount, " peer ", ap.Hash, " local ", local)
-				return errors.New("resume content drift")
+				return nonParkable(errors.New("resume content drift"))
 			} else if !ok {
 				errors.LogInfo(context.Background(), "mux resume: hash outside retained window, skipping drift check")
 			}
@@ -326,10 +330,13 @@ func (w *ServerWorker) watchHalfOpen() {
 			return
 		case <-t.C:
 		}
-		if w.gate.Load() == nil || w.done.Done() {
-			continue
+		if w.parkOnce.Load() || w.done.Done() {
+			return
 		}
 		g := w.gate.Load()
+		if g == nil || g.isSuspended() {
+			continue
+		}
 		idle := time.Since(g.lastAckRecv())
 		if halfOpenTripped(g.UnackedBytes(), idle, g.unackedAge(), 4*time.Second) {
 			// Park via a synthetic path: reuse run()'s park by closing
@@ -359,9 +366,11 @@ func (w *ServerWorker) ackHeartbeat() {
 		if g == nil || w.sessionManager.Load().Size() == 0 {
 			continue
 		}
-		count, tip := w.rx.tipSnapshot()
 		w.ackMu.mu.Lock()
-		w.ackMu.lastSent = count
+		count, tip := w.rx.tipSnapshot()
+		if count > w.ackMu.lastSent {
+			w.ackMu.lastSent = count
+		}
 		w.ackMu.lastTime = time.Now()
 		w.ackMu.mu.Unlock()
 		g.writeAck(count, tip)

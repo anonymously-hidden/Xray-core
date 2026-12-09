@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xtls/xray-core/common/mux"
 	. "github.com/xtls/xray-core/infra/conf"
 )
 
@@ -64,5 +65,21 @@ func TestMuxResumeConfigClamps(t *testing.T) {
 	}
 	if p.AckTimeout.Seconds() != 3 {
 		t.Fatalf("ackTimeout must clamp to 3s, got %v", p.AckTimeout)
+	}
+	p2 := (&MuxResumeConfig{Enabled: true, MaxStreamBufferKB: 4096, MaxWorkerBufferMB: 1}).ToPolicy()
+	if p2.MaxWorkerBuffer < p2.MaxStreamBuffer {
+		t.Fatalf("maxWorkerBuffer (%d) must be >= maxStreamBuffer (%d)", p2.MaxWorkerBuffer, p2.MaxStreamBuffer)
+	}
+}
+
+func TestMuxResumeBuildFailureDoesNotRegisterPolicy(t *testing.T) {
+	tag := "failed-vision-outbound-no-register"
+	raw := json.RawMessage(`{"address":"example.com","port":443,"id":"27848739-7e62-4138-9fd3-098a63964b6b","flow":"xtls-rprx-vision","encryption":"none"}`)
+	c := &OutboundDetourConfig{Tag: tag, Protocol: "vless", Settings: &raw, MuxResume: &MuxResumeConfig{Enabled: true}}
+	if _, err := c.Build(); err == nil {
+		t.Fatal("expected build failure for vision+muxResume")
+	}
+	if p := mux.LookupResumePolicy(tag); p.Enabled {
+		t.Fatal("failed Build() must not register resume policy in global registry")
 	}
 }

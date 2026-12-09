@@ -143,14 +143,6 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 	uplinkReader, upLinkWriter := pipe.New(opts...)
 	downlinkReader, downlinkWriter := pipe.New(opts...)
 
-	c, err := NewClientWorkerWithResume(transport.Link{
-		Reader: downlinkReader,
-		Writer: upLinkWriter,
-	}, f.Strategy, f.Resume)
-	if err != nil {
-		return nil, err
-	}
-
 	// Version negotiation is in-band on v1.mux.cool (RequestCommandMux on
 	// every protocol, Vision flow preserved): a v2 worker announces its
 	// resume token as the first frame, and the server sniffs it. Old
@@ -158,10 +150,26 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 	// the reliable fallback signal. A separate v2 magic hostname would go
 	// out as plain TCP (Vision bypass) and leak the announce to whoever
 	// answers that name on old servers.
-	useV2 := f.Resume.Enabled && !isV2Banned(v2BanKey(f.OutboundTag, muxCoolAddress))
+	// Evaluate v2 ban BEFORE constructing the worker so a banned fallback
+	// runs the pure v1 path (no gate, no Ack frames, no suspend/redial).
+	banKey := v2BanKey(f.OutboundTag, muxCoolAddress)
+	useV2 := f.Resume.Enabled && !isV2Banned(banKey)
+	policy := f.Resume
+	if !useV2 {
+		policy = DisabledPolicy()
+	}
+
+	c, err := NewClientWorkerWithResume(transport.Link{
+		Reader: downlinkReader,
+		Writer: upLinkWriter,
+	}, f.Strategy, policy)
+	if err != nil {
+		return nil, err
+	}
+
 	target := muxCoolAddress
 	c.useV2 = useV2
-	c.banKey = v2BanKey(f.OutboundTag, muxCoolAddress)
+	c.banKey = banKey
 	c.redialP = f.Proxy
 	c.redialD = f.Dialer
 	c.redialAddr = target
@@ -176,8 +184,6 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 		})
 	}
 
-	c.attachCarrier(upLinkWriter, downlinkReader)
-
 	if useV2 {
 		// Announce the resume token as the first frame so a later Resume
 		// on a fresh carrier can rebind this worker's sessions server-side.
@@ -186,8 +192,8 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 		meta.Option.Set(OptionData)
 		payload := encodeResume(ResumePayload{Token: c.token, Epoch: c.epoch.Load(), RxCount: 0, Hash: 0, HasHash: true})
 		if err := writeMetaWithFrame(upLinkWriter, meta, buf.MultiBuffer{payload}); err != nil {
-			useV2 = false
-			c.useV2 = false
+			common.Must(c.Close())
+			return nil, errors.New("failed to write resume announce").Base(err)
 		}
 	}
 
@@ -235,6 +241,16 @@ type ClientWorker struct {
 	downGen  uint64
 	downPipe buf.Reader
 	upPipe   buf.Writer
+	// targetEpoch records the gate's targetEpoch installed by the latest
+	// attachCarrier/attachCarrierSwap, paired with downGen under pipeMu.
+	targetEpoch uint64
+	// rebindCh is broadcast (closed and replaced under pipeMu) whenever
+	// attachCarrierSwap or clearSuspended updates carrier/suspend state,
+	// waking waitRebind immediately instead of polling.
+	rebindCh chan struct{}
+	// carrierCancel cancels the currently active carrier's context when
+	// superseded by a swap or when the worker closes.
+	carrierCancel context.CancelFunc
 	// banKey scopes the v2 fallback ban to this outbound tag + server.
 	banKey string
 	// suppressedEnds counts reactive Ends withheld for unknown sessions
@@ -246,9 +262,16 @@ type ClientWorker struct {
 	// counters can't serve: the first payload is stored within ~100ms
 	// while a real-path rejection is still traveling.
 	sawResumeReply atomic.Bool
+	// rebindAcceptedEpoch records the latest client epoch whose positive
+	// Resume reply passed validation, preventing redialAttempt's attempt
+	// timer from canceling an active replay flush.
+	rebindAcceptedEpoch atomic.Uint64
 	// negReply wakes redialAttempt when the server answers epoch 0
 	// ("nothing parked yet"), so the supervisor retries on cadence.
 	negReply chan struct{}
+	// reboundCh wakes redialAttempt as soon as rebind completes so the
+	// supervisor exits without stalling on the 8s attempt timeout.
+	reboundCh chan struct{}
 	// dialProbe records whether the initial carrier dial succeeded; only
 	// post-connect deaths count toward the v2 ban (see serveCarrier).
 	dialProbe  *banTrackingDialer
@@ -289,6 +312,14 @@ func NewClientWorker(stream transport.Link, s ClientStrategy) (*ClientWorker, er
 // NewClientWorkerWithResume creates a mux client with opt-in resume policy.
 // Flag-off (DisabledPolicy) follows the exact v1 path with zero extra cost.
 func NewClientWorkerWithResume(stream transport.Link, s ClientStrategy, policy ResumePolicy) (*ClientWorker, error) {
+	var token [16]byte
+	if policy.Enabled {
+		var err error
+		token, err = NewToken()
+		if err != nil {
+			return nil, errors.New("failed to generate mux resume token").Base(err)
+		}
+	}
 	c := &ClientWorker{
 		sessionManager: NewSessionManager(),
 		link:           stream,
@@ -296,14 +327,14 @@ func NewClientWorkerWithResume(stream transport.Link, s ClientStrategy, policy R
 		timer:          time.NewTicker(time.Second * 16),
 		strategy:       s,
 		resume:         policy,
+		token:          token,
 		createdAt:      time.Now(),
+		rebindCh:       make(chan struct{}),
 		negReply:       make(chan struct{}, 1),
+		reboundCh:      make(chan struct{}, 1),
 	}
 	c.epoch.Store(uint64(time.Now().UnixNano()))
 	if policy.Enabled {
-		if t, err := NewToken(); err == nil {
-			c.token = t
-		}
 		c.gate = newCarrierGate(stream.Writer, c.done.Wait(), policy)
 		c.gate.SetLabel(c.tokenString())
 		c.gate.dir = "up"
@@ -346,8 +377,8 @@ func (m *ClientWorker) monitor() {
 		select {
 		case <-m.done.Wait():
 			m.sessionManager.Close()
-			common.Interrupt(m.link.Writer)
-			common.Interrupt(m.link.Reader)
+			m.cancelCarrier()
+			m.interruptPipes()
 			return
 		case <-m.timer.C:
 			if m.sessionManager.CloseIfNoSessionAndIdle(checkSize, checkCount) {
@@ -570,10 +601,6 @@ func (m *ClientWorker) handleStatusKeep(gen uint64, meta *FrameMetadata, reader 
 	if werr != nil {
 		errors.LogInfoInner(context.Background(), werr, "failed to write to downstream. closing session ", s.ID)
 		s.Close(false)
-		if derr := buf.Copy(rr, buf.Discard); derr != nil {
-			return &frameReadError{derr}
-		}
-		return nil
 	}
 
 	return nil
@@ -624,17 +651,12 @@ func (m *ClientWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 	if !meta.Option.Has(OptionData) {
 		return nil
 	}
-	mb, err := readFullFrame(NewStreamReader(reader))
+	raw, err := readControlFrame(reader)
 	if err != nil {
 		if err == errFrameTooLarge {
 			return err
 		}
 		return &frameReadError{err}
-	}
-	defer buf.ReleaseMulti(mb)
-	var raw []byte
-	for _, b := range mb {
-		raw = append(raw, b.Bytes()...)
 	}
 	if len(raw) < minResumePayloadLen {
 		return errors.New("short resume payload")
@@ -660,11 +682,15 @@ func (m *ClientWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 		}
 		return nil
 	}
-	// Stale reply: a newer redial has since been sent (epochs advance
-	// per attempt). Acting on it would flush an outdated range and
-	// double-cover frames the newer attempt already owns.
-	if rp.Epoch < m.epoch.Load() {
+	// Stale or mismatched epoch reply: only the active attempt's exact epoch
+	// may trigger a replay flush. Also ignore duplicate replies once already
+	// unsuspended (or already accepted for this epoch).
+	curEpoch := m.epoch.Load()
+	if rp.Epoch != curEpoch || !m.IsSuspended() {
 		return nil
+	}
+	if m.gate != nil && rp.RxCount > m.gate.TxCount() {
+		return errors.New("resume count beyond sent")
 	}
 	// Fail closed on content drift: the server's (rx, hash) tip must
 	// match our sent history. Returning a plain error tears the worker
@@ -679,25 +705,30 @@ func (m *ClientWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 			}
 		}
 	}
+	if m.rebindAcceptedEpoch.Swap(curEpoch) == curEpoch {
+		return nil
+	}
+	flushEpoch := m.currentTargetEpoch()
 	flushed := 0
 	go func() {
 		if m.gate != nil {
-			if rp.RxCount > m.gate.TxCount() {
-				errors.LogInfoInner(context.Background(), errors.New("resume count beyond sent"), "mux resume: rebind flush failed")
-				return
-			}
 			sent := m.gate.TxCount()
-			if err := m.gate.flushSince(rp.RxCount); err != nil {
+			if err := m.gate.flushSinceEpoch(rp.RxCount, flushEpoch); err != nil {
 				errors.LogInfoInner(context.Background(), err, "mux resume: rebind flush failed")
 				return
 			}
-			// Free what the peer confirms, mirroring the server side.
-			m.gate.ack(rp.RxCount)
+			// Free what the peer confirms and unsuspend atomically only if
+			// our target epoch is still active.
+			if !m.clearSuspendedForEpoch(flushEpoch, rp.RxCount) {
+				errors.LogInfo(context.Background(), "mux resume: stale rebind flush skipped unsuspend token ", m.tokenString())
+				return
+			}
 			if sent > rp.RxCount {
 				flushed = int(sent - rp.RxCount)
 			}
+		} else {
+			m.clearSuspended()
 		}
-		m.clearSuspended()
 		errors.LogInfo(context.Background(), "mux resume: reattached token ", m.tokenString(), " replayed ", flushed, " frames")
 	}()
 	// Flush runs off the reader loop (bidirectional unacked data above
@@ -714,17 +745,12 @@ func (m *ClientWorker) handleStatusAck(meta *FrameMetadata, reader *buf.Buffered
 	if !meta.Option.Has(OptionData) {
 		return nil
 	}
-	mb, err := readFullFrame(NewStreamReader(reader))
+	raw, err := readControlFrame(reader)
 	if err != nil {
 		if err == errFrameTooLarge {
 			return err
 		}
 		return &frameReadError{err}
-	}
-	defer buf.ReleaseMulti(mb)
-	var raw []byte
-	for _, b := range mb {
-		raw = append(raw, b.Bytes()...)
 	}
 	if len(raw) < minAckPayloadLen {
 		return errors.New("short ack payload")
@@ -733,11 +759,13 @@ func (m *ClientWorker) handleStatusAck(meta *FrameMetadata, reader *buf.Buffered
 	if err != nil {
 		return err
 	}
-	if m.gate != nil {
-		m.gate.ack(ap.RxCount)
-	}
-	if ap.HasHash {
-		if g := m.gate; g != nil {
+	if g := m.gate; g != nil {
+		if ap.RxCount > g.TxCount() {
+			errors.LogWarning(context.Background(), "mux resume: ack count beyond sent token ", m.tokenString(), " rx ", ap.RxCount, " tx ", g.TxCount())
+			return errors.New("ack count beyond sent")
+		}
+		g.ack(ap.RxCount)
+		if ap.HasHash {
 			if ok, drift, local := g.verifyRxHash(ap.RxCount, ap.Hash); drift {
 				errors.LogWarning(context.Background(), "mux resume: RESUME DRIFT token ", m.tokenString(), " rx ", ap.RxCount, " peer ", ap.Hash, " local ", local)
 				return errors.New("resume content drift")
@@ -924,16 +952,28 @@ func (m *ClientWorker) waitRebind(gen uint64) bool {
 		if m.done.Done() {
 			return false
 		}
-		if !m.IsSuspended() || m.currentGen() != gen {
+		m.pipeMu.Lock()
+		curGen := m.downGen
+		ch := m.rebindCh
+		m.pipeMu.Unlock()
+		if !m.IsSuspended() || curGen != gen {
 			return true
 		}
-		if time.Now().After(m.suspendDeadline()) {
+		rem := time.Until(m.suspendDeadline())
+		if rem <= 0 {
 			return false
 		}
+		if rem > 500*time.Millisecond {
+			rem = 500 * time.Millisecond
+		}
+		t := time.NewTimer(rem)
 		select {
 		case <-m.done.Wait():
+			t.Stop()
 			return false
-		case <-time.After(500 * time.Millisecond):
+		case <-ch:
+			t.Stop()
+		case <-t.C:
 		}
 	}
 }

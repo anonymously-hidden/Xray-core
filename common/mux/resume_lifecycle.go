@@ -130,14 +130,57 @@ func (m *ClientWorker) IsSuspended() bool {
 // Initial pairing: no older reader exists, so the generation stays at
 // the rx initial value (paired here, not bumped).
 func (m *ClientWorker) attachCarrier(upW buf.Writer, downR buf.Reader) {
+	var ep uint64
 	if m.gate != nil {
-		m.gate.swapTarget(upW)
+		ep = m.gate.swapTarget(upW)
 	}
 	m.pipeMu.Lock()
 	m.upPipe = upW
 	m.downPipe = downR
 	m.downReader = &buf.BufferedReader{Reader: downR}
 	m.downGen = m.rx.generation()
+	m.targetEpoch = ep
+	m.pipeMu.Unlock()
+}
+
+// currentTargetEpoch returns the gate targetEpoch installed by the latest
+// attachCarrier/attachCarrierSwap.
+func (m *ClientWorker) currentTargetEpoch() uint64 {
+	m.pipeMu.Lock()
+	defer m.pipeMu.Unlock()
+	return m.targetEpoch
+}
+
+// setCarrierCancel records the active carrier's cancel func, canceling any
+// previous carrier's context if still live.
+func (m *ClientWorker) setCarrierCancel(cancel context.CancelFunc) {
+	m.pipeMu.Lock()
+	old := m.carrierCancel
+	m.carrierCancel = cancel
+	m.pipeMu.Unlock()
+	if old != nil {
+		old()
+	}
+}
+
+// cancelCarrier cancels the active carrier context (used on worker close).
+func (m *ClientWorker) cancelCarrier() {
+	m.pipeMu.Lock()
+	old := m.carrierCancel
+	m.carrierCancel = nil
+	m.pipeMu.Unlock()
+	if old != nil {
+		old()
+	}
+}
+
+// notifyRebind wakes waitRebind immediately (broadcast under pipeMu).
+func (m *ClientWorker) notifyRebind() {
+	m.pipeMu.Lock()
+	if m.rebindCh != nil {
+		close(m.rebindCh)
+		m.rebindCh = make(chan struct{})
+	}
 	m.pipeMu.Unlock()
 }
 
@@ -167,10 +210,17 @@ func (m *ClientWorker) serveCarrier(p proxy.Outbound, d internet.Dialer, uplinkR
 	ctx := session.ContextWithOutbounds(context.Background(), outbounds)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	m.setCarrierCancel(cancel)
 
 	pumpDone := make(chan error, 1)
 	go func() { pumpDone <- p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d) }()
-	errP := <-pumpDone
+	var errP error
+	select {
+	case errP = <-pumpDone:
+	case <-m.done.Wait():
+		cancel()
+		return
+	}
 	if errP != nil {
 		errC := errors.Cause(errP)
 		if !(goerrors.Is(errC, io.EOF) || goerrors.Is(errC, io.ErrClosedPipe) || goerrors.Is(errC, context.Canceled)) {
@@ -243,16 +293,29 @@ func (m *ClientWorker) startSupervisor(p proxy.Outbound, d internet.Dialer, targ
 			if m.done.Done() || !m.IsSuspended() {
 				return
 			}
-			if time.Now().After(m.suspendDeadline()) {
+			rem := time.Until(m.suspendDeadline())
+			if rem <= 0 {
 				common.Must(m.done.Close())
 				return
 			}
 			dl := delays[di%len(delays)]
 			di++
+			if dl > rem {
+				dl = rem
+			}
+			t := time.NewTimer(dl)
 			select {
 			case <-m.done.Wait():
+				t.Stop()
 				return
-			case <-time.After(dl):
+			case <-t.C:
+			}
+			if m.done.Done() || !m.IsSuspended() {
+				return
+			}
+			if time.Now().After(m.suspendDeadline()) {
+				common.Must(m.done.Close())
+				return
 			}
 			m.redialAttempt(p, d, target)
 		}
@@ -269,6 +332,17 @@ func (m *ClientWorker) redialAttempt(p proxy.Outbound, d internet.Dialer, target
 	select {
 	case <-m.negReply: // drop a stale signal from an earlier attempt
 	default:
+	}
+	select {
+	case <-m.reboundCh: // drop a stale signal from an earlier episode
+	default:
+	}
+
+	wait := 8 * time.Second
+	if rem := time.Until(m.suspendDeadline()); rem <= 0 {
+		return
+	} else if rem < wait {
+		wait = rem
 	}
 
 	m.epoch.Add(1)
@@ -295,6 +369,7 @@ func (m *ClientWorker) redialAttempt(p proxy.Outbound, d internet.Dialer, target
 	}}
 	ctx := session.ContextWithOutbounds(context.Background(), outbounds)
 	ctx, cancel := context.WithCancel(ctx)
+	m.setCarrierCancel(cancel)
 	pumpDone := make(chan error, 1)
 	go func() {
 		defer cancel()
@@ -315,11 +390,21 @@ func (m *ClientWorker) redialAttempt(p proxy.Outbound, d internet.Dialer, target
 		m.enterSuspend()
 		m.startSupervisor(p, d, target)
 	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
 	case <-pumpDone:
 	case <-m.done.Wait():
+		cancel()
 	case <-m.negReply:
-	case <-time.After(8 * time.Second):
+		cancel()
+	case <-m.reboundCh:
+	case <-timer.C:
+		// Cancel a stalled attempt unless it already received a positive
+		// Resume reply (mid-flush) or cleared suspend.
+		if m.IsSuspended() && m.rebindAcceptedEpoch.Load() != myEpoch {
+			cancel()
+		}
 	}
 }
 
@@ -327,6 +412,10 @@ func (m *ClientWorker) redialAttempt(p proxy.Outbound, d internet.Dialer, target
 // bytes make discards replayable), install the new ones, and retire the
 // old reader generation so waitRebind wakes for the new downlink.
 func (m *ClientWorker) attachCarrierSwap(upW buf.Writer, downR buf.Reader) {
+	var ep uint64
+	if m.gate != nil {
+		ep = m.gate.swapTarget(upW)
+	}
 	m.pipeMu.Lock()
 	oldUp, oldDown := m.upPipe, m.downPipe
 	m.upPipe = upW
@@ -336,12 +425,14 @@ func (m *ClientWorker) attachCarrierSwap(upW buf.Writer, downR buf.Reader) {
 	// the unseal and the retirement are one step, so no frame can admit
 	// against a half-installed carrier.
 	m.downGen = m.rx.newGeneration()
+	m.targetEpoch = ep
+	if m.rebindCh != nil {
+		close(m.rebindCh)
+		m.rebindCh = make(chan struct{})
+	}
 	m.pipeMu.Unlock()
 	common.Interrupt(oldUp)
 	common.Interrupt(oldDown)
-	if m.gate != nil {
-		m.gate.swapTarget(upW)
-	}
 	// Frames the stale reader already buffered can never admit again
 	// (generation mismatch) — the peer replays them. See readLoop and
 	// admit.
@@ -386,6 +477,31 @@ func (m *ClientWorker) clearSuspended() {
 	if m.gate != nil {
 		m.gate.setSuspended(false)
 	}
+	m.notifyRebind()
+	select {
+	case m.reboundCh <- struct{}{}:
+	default:
+	}
+}
+
+// clearSuspendedForEpoch atomically acks peerRx and unsuspends forwarding
+// iff the gate is still on expectedEpoch, preventing a stale flush from
+// clearing a newer suspend episode.
+func (m *ClientWorker) clearSuspendedForEpoch(expectedEpoch, peerRx uint64) bool {
+	if m.gate != nil && !m.gate.ackAndUnsuspend(expectedEpoch, peerRx) {
+		return false
+	}
+	m.suspMu.Lock()
+	if m.gate == nil || m.gate.targetEpoch.Load() == expectedEpoch {
+		m.suspendEnd = time.Time{}
+	}
+	m.suspMu.Unlock()
+	m.notifyRebind()
+	select {
+	case m.reboundCh <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 // watchHalfOpen forces suspend when bytes sit unacked past AckTimeout
@@ -433,9 +549,11 @@ func (m *ClientWorker) ackHeartbeat() {
 		if m.gate == nil || m.IsSuspended() || m.sessionManager.Size() == 0 {
 			continue
 		}
-		count, tip := m.rx.tipSnapshot()
 		m.ackMu.mu.Lock()
-		m.ackMu.lastSent = count
+		count, tip := m.rx.tipSnapshot()
+		if count > m.ackMu.lastSent {
+			m.ackMu.lastSent = count
+		}
 		m.ackMu.lastTime = time.Now()
 		m.ackMu.mu.Unlock()
 		m.gate.writeAck(count, tip)

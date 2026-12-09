@@ -158,6 +158,9 @@ func (m *MuxResumeConfig) ToPolicy() mux.ResumePolicy {
 	if m.MaxWorkerBufferMB > 0 {
 		p.MaxWorkerBuffer = int64(m.MaxWorkerBufferMB) * 1024 * 1024
 	}
+	if p.MaxWorkerBuffer < p.MaxStreamBuffer {
+		p.MaxWorkerBuffer = p.MaxStreamBuffer
+	}
 	if m.AckEveryMs > 0 {
 		// Peer half-open timeout is 4s: keep acks well inside it.
 		ms := m.AckEveryMs
@@ -458,7 +461,6 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		if c.Tag == "" {
 			return nil, errors.New(`"muxResume.enabled" requires the outbound to have a "tag" (policies are per-tag; untagged would silently do nothing)`)
 		}
-		mux.RegisterResumePolicy(c.Tag, c.MuxResume.ToPolicy())
 	}
 
 	settings := []byte("{}")
@@ -512,6 +514,13 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 			}
 			senderSettings.StreamSettings.SocketSettings.DomainStrategy = strategy
 		}
+	}
+
+	if c.MuxResume != nil && c.MuxResume.Enabled {
+		if senderSettings.MultiplexSettings == nil || !senderSettings.MultiplexSettings.Enabled {
+			errors.LogWarning(context.Background(), `"muxResume.enabled" on outbound "`, c.Tag, `" has no effect without "mux.enabled"`)
+		}
+		mux.RegisterResumePolicy(c.Tag, c.MuxResume.ToPolicy())
 	}
 
 	return &core.OutboundHandlerConfig{

@@ -203,7 +203,9 @@ func (w *ServerWorker) monitor() {
 		checkCount := sm.Count()
 		select {
 		case <-w.done.Wait():
-			sm.Close()
+			// Reload: parkForResume may have swapped in a fresh empty manager
+			// since this iteration began; never close a parked manager.
+			w.sessionManager.Load().Close()
 			common.Interrupt(w.link.Writer)
 			common.Interrupt(w.link.Reader)
 			return
@@ -346,11 +348,17 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	if w.resumeHasToken {
 		if existing, ok := w.sessionManager.Load().Get(meta.SessionID); ok {
 			if !existing.unborn {
-				return errors.New("duplicate New for live session")
+				return nonParkable(errors.New("duplicate New for live session"))
+			}
+			if !meta.Option.Has(OptionData) {
+				return nonParkable(errors.New("duplicate New without data for unborn session"))
 			}
 			rr := existing.NewReader(reader, &meta.Target)
 			mb, rerr := readFullFrame(rr)
 			if rerr != nil {
+				if rerr == errFrameTooLarge {
+					return nonParkable(rerr)
+				}
 				return rerr
 			}
 			// Admit before delivery (see handleStatusKeep): a sealed
@@ -368,7 +376,6 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 			w.maybeSendAck()
 			if werr != nil {
 				existing.Close(false)
-				return buf.Copy(rr, buf.Discard)
 			}
 			return nil
 		}
@@ -402,9 +409,11 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	}
 	go handle(ctx, s, w.out())
 	if !meta.Option.Has(OptionData) {
-		if n, ok := w.rx.admit(0, meta.Target.Network == net.Network_TCP, meta.SessionID, nil); ok {
-			traceAdmit(s, n, meta.SessionID, nil, "up")
-			w.maybeSendAck()
+		if w.resumeHasToken {
+			if n, ok := w.rx.admit(0, meta.Target.Network == net.Network_TCP, meta.SessionID, nil); ok {
+				traceAdmit(s, n, meta.SessionID, nil, "up")
+				w.maybeSendAck()
+			}
 		}
 		return nil
 	}
@@ -427,6 +436,9 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	}
 	mb, rerr := readFullFrame(rr)
 	if rerr != nil {
+		if rerr == errFrameTooLarge {
+			return nonParkable(rerr)
+		}
 		// Never delivered and never counted: the session stays tabled
 		// but unborn, so the rebind replay lands on the idempotent
 		// branch above instead of colliding. If no rebind comes, the
@@ -451,7 +463,6 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 	w.maybeSendAck()
 	if werr != nil {
 		s.Close(false)
-		return buf.Copy(rr, buf.Discard)
 	}
 	return nil
 }
@@ -504,6 +515,9 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 		// discarding (see client handleStatusKeep).
 		mb, rerr := readFullFrame(NewStreamReader(reader))
 		if rerr != nil {
+			if rerr == errFrameTooLarge {
+				return nonParkable(rerr)
+			}
 			return rerr
 		}
 		if n, ok := w.rx.admit(0, count, meta.SessionID, mb); ok {
@@ -519,23 +533,20 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 	rr := s.NewReader(reader, &meta.Target)
 	if !w.resumeHasToken {
 		// Flag-off: original upstream streaming delivery — unbounded,
-		// byte-identical v1 path.
+		// byte-identical v1 path with zero resume overhead.
 		err := buf.Copy(rr, s.output)
 		if err != nil && buf.IsWriteError(err) {
 			errors.LogInfoInner(context.Background(), err, "failed to write to downstream writer. closing session ", s.ID)
 			s.Close(false)
 			return buf.Copy(rr, buf.Discard)
 		}
-		if err == nil && count {
-			if n, ok := w.rx.admit(0, true, meta.SessionID, nil); ok {
-				traceAdmit(s, n, meta.SessionID, nil, "up")
-				w.maybeSendAck()
-			}
-		}
 		return err
 	}
 	mb, rerr := readFullFrame(rr)
 	if rerr != nil {
+		if rerr == errFrameTooLarge {
+			return nonParkable(rerr)
+		}
 		return rerr
 	}
 	// Sealed mid-park: drop uncounted; the peer replays it after rebind.
@@ -552,7 +563,6 @@ func (w *ServerWorker) handleStatusKeep(meta *FrameMetadata, reader *buf.Buffere
 	if werr != nil {
 		errors.LogInfoInner(context.Background(), werr, "failed to write to downstream writer. closing session ", s.ID)
 		s.Close(false)
-		return buf.Copy(rr, buf.Discard)
 	}
 
 	return nil
@@ -620,7 +630,7 @@ func (w *ServerWorker) handleMeta(ctx context.Context, reader *buf.BufferedReade
 		err = w.handleStatusAck(meta, reader)
 	default:
 		status := meta.SessionStatus
-		return errors.New("unknown status: ", status)
+		return nonParkable(errors.New("unknown status: ", status))
 	}
 
 	if err != nil {
@@ -635,9 +645,12 @@ func (w *ServerWorker) run(ctx context.Context) {
 		// The run loop is over: no more deliveries from the old
 		// carrier. Adopters waiting on quiesced may proceed.
 		close(w.quiesced)
-		if !parked {
-			common.Must(w.done.Close())
-		}
+		// Always close w.done when run exits: parkForResume already swapped
+		// sessionManager to an empty manager and the gate uses token-scoped
+		// resumeDone, so closing w.done immediately stops monitor(),
+		// watchHalfOpen(), ackHeartbeat(), and DispatchLink without touching
+		// parked sessions.
+		common.Must(w.done.Close())
 		// A parked worker's sessions outlive it (adopt or janitor owns
 		// them now); anything else dies with the worker. The parkOnce
 		// re-check covers a park that landed after this run's own call
@@ -675,7 +688,7 @@ func (w *ServerWorker) run(ctx context.Context) {
 		ferr = w.handleMeta(ctx, reader, &first)
 	}
 	if ferr != nil {
-		if w.parkForResume(ctx) {
+		if !isNonParkable(ferr) && w.parkForResume(ctx) {
 			parked = true
 			return
 		}
@@ -697,7 +710,7 @@ func (w *ServerWorker) run(ctx context.Context) {
 		default:
 			err := w.handleFrame(ctx, reader)
 			if err != nil {
-				if w.parkForResume(ctx) {
+				if !isNonParkable(err) && w.parkForResume(ctx) {
 					parked = true
 					return
 				}
@@ -773,13 +786,18 @@ func (w *ServerWorker) parkForResume(ctx context.Context) bool {
 	if user == "" {
 		user = w.localUser
 	}
-	// Fresh tokenDone per park: the previous park's done may still be
-	// owned by an entry (adopted or expired), which closes it itself.
-	w.resumeDone = newTokenDone()
+	// Reuse the token-scoped done so waiters already blocked in gate.reserve
+	// never remain stuck on an orphaned channel after park expiry. Only
+	// allocate when none exists yet (adopt consumes the handover entry, so
+	// this worker is the sole owner until hsPut below).
+	if w.resumeDone == nil {
+		w.resumeDone = newTokenDone()
+	}
 	if g := w.gate.Load(); g != nil {
 		g.setSuspended(true)
 		g.swapDone(w.resumeDone.wait())
 	}
+	liveRegRemove(w.resumeToken, w)
 	nSessions := sm.Size()
 	hsPut(w.resumeToken, &suspendedWorker{
 		manager: sm,

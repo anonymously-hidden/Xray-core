@@ -84,6 +84,26 @@ func GateHashStateForTest(g *carrierGate) (tipSeq, tip, baseSeq, base uint64) {
 
 func GateFlushSinceForTest(g *carrierGate, peerRx uint64) error { return g.flushSince(peerRx) }
 
+func GateFlushSinceEpochForTest(g *carrierGate, peerRx, epoch uint64) error {
+	return g.flushSinceEpoch(peerRx, epoch)
+}
+
+func GateTargetEpochForTest(g *carrierGate) uint64 { return g.targetEpoch.Load() }
+
+func GateAckAndUnsuspendForTest(g *carrierGate, expectedEpoch, n uint64) bool {
+	return g.ackAndUnsuspend(expectedEpoch, n)
+}
+
+func GateSwapDoneForTest(g *carrierGate, done <-chan struct{}) { g.swapDone(done) }
+
+func GateIsSuspendedForTest(g *carrierGate) bool { return g.isSuspended() }
+
+func GateFramesCapForTest(g *carrierGate) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return cap(g.frames)
+}
+
 func GateWriteAckForTest(g *carrierGate, rx, h uint64) { g.writeAck(rx, h) }
 
 func GateUnackedAgeForTest(g *carrierGate) time.Duration { return g.unackedAge() }
@@ -180,3 +200,19 @@ func V2BanKeyForTest(tag string, target net.Address) string { return v2BanKey(ta
 func ShouldFallbackV1ForTest(connected, sawReply bool, age time.Duration) bool {
 	return shouldFallbackV1(connected, sawReply, age)
 }
+
+func LiveRegResetForTest() {
+	liveRegMu.Lock()
+	liveReg = make(map[[16]byte]liveEntry)
+	liveRegMu.Unlock()
+}
+
+func LiveRegPutForTest(token [16]byte, w *ServerWorker, epoch uint64, user string) {
+	liveRegPut(token, w, epoch, user)
+}
+
+func LiveRegFindForTest(token [16]byte) *ServerWorker {
+	return liveRegFind(token)
+}
+
+func WorkerHasGateForTest(w *ClientWorker) bool { return w.gate != nil }

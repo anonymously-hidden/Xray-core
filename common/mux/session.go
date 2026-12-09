@@ -175,6 +175,7 @@ func (m *SessionManager) Reparent(dst *SessionManager) {
 	for id, s := range m.sessions {
 		s.setParent(dst)
 		dst.sessions[id] = s
+		dst.count++
 	}
 	m.sessions = make(map[uint16]*Session, 16)
 }
@@ -225,10 +226,21 @@ func (s *Session) Close(locked bool) error {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	parent := s.getParent()
+	var parent *SessionManager
 	if !locked {
-		parent.Lock()
-		defer parent.Unlock()
+		// Re-verify parent after locking: Reparent may move the session to a
+		// new manager between getParent and Lock.
+		for {
+			parent = s.getParent()
+			parent.Lock()
+			if s.getParent() == parent {
+				defer parent.Unlock()
+				break
+			}
+			parent.Unlock()
+		}
+	} else {
+		parent = s.getParent()
 	}
 	locked = true
 	if s.closed {

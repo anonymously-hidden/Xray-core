@@ -102,6 +102,23 @@ func decodeAck(p []byte) (AckPayload, error) {
 	return a, nil
 }
 
+// readControlFrame reads a framed control payload (Resume/Ack) and flattens
+// it into a single byte slice, releasing the underlying buffers. Read errors
+// are returned raw so callers can classify transport cuts vs. size-bound
+// errors.
+func readControlFrame(reader *buf.BufferedReader) ([]byte, error) {
+	mb, err := readFullFrame(NewStreamReader(reader))
+	if err != nil {
+		return nil, err
+	}
+	defer buf.ReleaseMulti(mb)
+	raw := make([]byte, 0, mb.Len())
+	for _, b := range mb {
+		raw = append(raw, b.Bytes()...)
+	}
+	return raw, nil
+}
+
 // chainFP folds one counted frame into a cumulative content hash. Both
 // ends feed identical (seq, sid, payloadLen, payloadCRC) for the same
 // logical frame, so any divergence — reordered, duplicated, skipped or
