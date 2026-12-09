@@ -60,6 +60,7 @@ type Handler struct {
 	streamSettings  *internet.MemoryStreamConfig
 	proxyConfig     proto.Message
 	proxy           proxy.Outbound
+	outboundManager outbound.Manager
 	mux             *mux.ClientManager
 	xudp            *mux.ClientManager
 	udp443          string
@@ -119,14 +120,22 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 
 	if h.senderSettings != nil && h.senderSettings.MultiplexSettings != nil {
 		if config := h.senderSettings.MultiplexSettings; config.Enabled {
+			isXDrive := h.streamSettings != nil && h.streamSettings.ProtocolName == "xdrive"
 			if config.Concurrency < 0 {
 				h.mux = &mux.ClientManager{Enabled: false}
 			}
-			if config.Concurrency >= 0 && config.Concurrency <= 128 {
+			if config.Concurrency == 0 {
+				config.Concurrency = 8
+			}
+			if isXDrive && config.Concurrency > 0 && config.Concurrency < 128 {
 				config.Concurrency = 128
 			}
 			if config.Concurrency > 0 {
 				resume := mux.LookupResumePolicy(h.tag)
+				maxConn := uint32(1024)
+				if isXDrive {
+					maxConn = 0
+				}
 				h.mux = &mux.ClientManager{
 					Enabled: true,
 					Picker: &mux.IncrementalWorkerPicker{
@@ -135,7 +144,7 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 							Dialer: h,
 							Strategy: mux.ClientStrategy{
 								MaxConcurrency: uint32(config.Concurrency),
-								MaxConnection:  1024,
+								MaxConnection:  maxConn,
 							},
 							Resume:      resume,
 							OutboundTag: h.tag,
@@ -150,6 +159,10 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 				h.xudp = nil // same as before
 			}
 			if config.XudpConcurrency > 0 {
+				maxConn := uint32(1024)
+				if isXDrive {
+					maxConn = 0
+				}
 				h.xudp = &mux.ClientManager{
 					Enabled: true,
 					Picker: &mux.IncrementalWorkerPicker{
@@ -158,7 +171,7 @@ func NewHandler(ctx context.Context, config *core.OutboundHandlerConfig) (outbou
 							Dialer: h,
 							Strategy: mux.ClientStrategy{
 								MaxConcurrency: uint32(config.XudpConcurrency),
-								MaxConnection:  1024,
+								MaxConnection:  maxConn,
 							},
 							// UDP payloads are never retained or
 							// replayed: resume buys nothing here, so
@@ -186,40 +199,45 @@ func (h *Handler) Tag() string {
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
-	content := session.ContentFromContext(ctx)
-	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() && (content == nil || !content.SkipDNSResolve) {
-		strategy := h.senderSettings.TargetStrategy
-		if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
-			strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
-		}
-		ips, err := internet.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
-		if err != nil {
-			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
-			if h.senderSettings.TargetStrategy.ForceIP() {
-				err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				common.Interrupt(link.Writer)
-				common.Interrupt(link.Reader)
-				return
-			}
+	if h.senderSettings != nil && h.senderSettings.TargetStrategy.HasStrategy() && ob.Target.Address.Family().IsDomain() {
+		if session.SkipDNSResolveFromContext(ctx) {
+			errors.LogInfo(ctx, "bypassing targetStrategy ", h.senderSettings.TargetStrategy, " for ", ob.Target, "; preserving target domain")
 		} else {
-			unchangedDomain := ob.Target.Address.Domain()
-			ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
-			errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
+			strategy := h.senderSettings.TargetStrategy
+			if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil {
+				strategy = strategy.GetDynamicStrategy(ob.OriginalTarget.Address.Family())
+			}
+			ips, err := internet.LookupForIP(ob.Target.Address.Domain(), strategy, nil)
+			if err != nil {
+				errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
+				if h.senderSettings.TargetStrategy.ForceIP() {
+					err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
+					session.SubmitOutboundErrorToOriginator(ctx, err)
+					common.Interrupt(link.Writer)
+					common.Interrupt(link.Reader)
+					return
+				}
+			} else {
+				unchangedDomain := ob.Target.Address.Domain()
+				ob.Target.Address = net.IPAddress(ips[dice.Roll(len(ips))])
+				errors.LogInfo(ctx, "target: ", unchangedDomain, " resolved to: ", ob.Target.Address.String())
+			}
 		}
 	}
+	reader, writer := link.Reader, link.Writer
 	if ob.Target.Network == net.Network_UDP && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address != ob.Target.Address {
 		link.Reader = &buf.EndpointOverrideReader{Reader: link.Reader, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 		link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 	}
+
 	if h.mux != nil {
 		test := func(err error) {
 			if err != nil {
 				err := errors.New("failed to process mux outbound traffic").Base(err)
 				session.SubmitOutboundErrorToOriginator(ctx, err)
 				errors.LogInfo(ctx, err.Error())
-				common.Interrupt(link.Writer)
-				common.Interrupt(link.Reader)
+				common.Interrupt(writer)
+				common.Interrupt(reader)
 			}
 		}
 		if ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
@@ -245,6 +263,12 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	}
 out:
 	err := h.proxy.Process(ctx, link, h)
+	var completion interface{ DeferWriterClose() bool }
+	if goerrors.As(err, &completion) && completion.DeferWriterClose() {
+		go common.Close(writer)
+		common.Interrupt(reader)
+		return
+	}
 	var errC error
 	if err != nil {
 		errC = errors.Cause(err)
@@ -257,15 +281,15 @@ out:
 		err := errors.New("failed to process outbound traffic").Base(err)
 		session.SubmitOutboundErrorToOriginator(ctx, err)
 		errors.LogInfo(ctx, err.Error())
-		common.Interrupt(link.Writer)
+		common.Interrupt(writer)
 	} else {
 		if errC != nil && goerrors.Is(errC, io.ErrClosedPipe) {
-			common.Interrupt(link.Writer)
+			common.Interrupt(writer)
 		} else {
-			common.Close(link.Writer)
+			common.Close(writer)
 		}
 	}
-	common.Interrupt(link.Reader)
+	common.Interrupt(reader)
 }
 
 func (h *Handler) DestIpAddress() net.IP {
@@ -338,6 +362,7 @@ func (h *Handler) Start() error {
 // Close implements common.Closable.
 func (h *Handler) Close() error {
 	common.Close(h.mux)
+	common.Close(h.xudp)
 	common.Close(h.proxy)
 	return nil
 }

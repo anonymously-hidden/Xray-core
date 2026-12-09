@@ -41,9 +41,8 @@ type opTemplate struct {
 	// NextPagePath extracts a JSON token for the next list URL's query-escaped {pageToken}.
 	NextPagePath string `json:"nextPagePath"`
 
-	// HrefPath makes the operation two-step, as in the Yandex Disk REST API: the first request
-	// answers with a JSON body, the URL found at HrefPath is then called with HrefMethod (GET by
-	// default), carrying the payload. The URL is used as given, with neither auth nor headers.
+	// HrefPath extracts a URL from the first JSON response for a second request.
+	// Use HrefMethod (GET by default) and send the payload without template auth or headers.
 	HrefPath   string `json:"hrefPath"`
 	HrefMethod string `json:"hrefMethod"`
 
@@ -71,13 +70,12 @@ type storageTemplate struct {
 
 type templateStorage struct {
 	*templateShared
-	// a session has a client and inflight of its own, see session
+	// Each session has its own client and concurrency limit.
 	client   *http.Client
 	inflight chan struct{}
 	release  func()
 }
 
-// templateShared is what the sessions of a storage have in common
 type templateShared struct {
 	conns       *connPool
 	tmpl        *storageTemplate
@@ -160,8 +158,7 @@ func newTemplateStorage(streamSettings *internet.MemoryStreamConfig, config *Con
 	}, nil
 }
 
-// session returns a storage for one session, over the connections of XMUX
-// until Close, with the token of s
+// session shares the XMUX pool and token cache.
 func (s *templateStorage) session() backend {
 	transport := &sessionTransport{pool: s.conns}
 	return &templateStorage{
@@ -178,6 +175,8 @@ const (
 	adapterMaxMetadataBody = 1 << 20
 	adapterMaxErrorBody    = 64 << 10
 )
+
+type maxBodyKey struct{}
 
 func adapterObjectLimit(ctx context.Context) int64 {
 	limit := int64(maxSegmentBytes)
@@ -342,9 +341,6 @@ func (s *templateStorage) fetchTemplateToken(ctx context.Context) (string, time.
 	}
 	resp, err := s.tokenClient.Do(req)
 	if err != nil {
-		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
-		}
 		return "", 0, errors.New("failed to fetch the token").Base(err)
 	}
 	defer resp.Body.Close()
@@ -352,17 +348,18 @@ func (s *templateStorage) fetchTemplateToken(ctx context.Context) (string, time.
 	if resp.StatusCode != http.StatusOK {
 		limit = adapterMaxErrorBody
 	}
+	permanent := resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests
 	payload, err := readAdapterBody(resp.Body, limit)
 	if err != nil {
 		readErr := errors.New("failed to read the token response").Base(err)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+		if permanent {
 			return "", 0, permanentAdapterError(readErr)
 		}
 		return "", 0, readErr
 	}
 	if resp.StatusCode != http.StatusOK {
 		err := errors.New("the token endpoint answered ", resp.StatusCode)
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+		if permanent {
 			return "", 0, permanentAdapterError(err)
 		}
 		return "", 0, err
@@ -410,15 +407,10 @@ func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[strin
 			return 0, nil, err
 		}
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return 0, nil, ctx.Err()
-			case <-time.After(jitter(backoff)):
+			if err := sleepContext(ctx, jitter(backoff)); err != nil {
+				return 0, nil, err
 			}
-			backoff *= 2
-			if backoff > driveMaxBackoff {
-				backoff = driveMaxBackoff
-			}
+			backoff = min(backoff*2, driveMaxBackoff)
 		}
 
 		var authHeaders map[string]string
@@ -468,9 +460,6 @@ func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[strin
 		}
 		resp, err := s.client.Do(req)
 		if err != nil {
-			if resp != nil && resp.Body != nil {
-				resp.Body.Close()
-			}
 			<-s.inflight
 			if ctx.Err() != nil {
 				return 0, nil, ctx.Err()
@@ -481,17 +470,7 @@ func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[strin
 			}
 			continue
 		}
-		limit := op.responseLimit
-		if limit <= 0 {
-			switch op {
-			case &s.tmpl.Get:
-				limit = adapterObjectLimit(ctx)
-			case &s.tmpl.List:
-				limit = adapterMaxListResponse
-			default:
-				limit = adapterMaxMetadataBody
-			}
-		}
+		limit := s.responseLimit(ctx, op)
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			limit = adapterMaxErrorBody
 		} else if op.HrefPath != "" {
@@ -525,6 +504,20 @@ func (s *templateStorage) do(ctx context.Context, op *opTemplate, vars map[strin
 	return 0, nil, lastErr
 }
 
+func (s *templateStorage) responseLimit(ctx context.Context, op *opTemplate) int64 {
+	if op.responseLimit > 0 {
+		return op.responseLimit
+	}
+	switch op {
+	case &s.tmpl.Get:
+		return adapterObjectLimit(ctx)
+	case &s.tmpl.List:
+		return adapterMaxListResponse
+	default:
+		return adapterMaxMetadataBody
+	}
+}
+
 // run performs op, following its href when the operation is two-step.
 func (s *templateStorage) run(ctx context.Context, op *opTemplate, vars map[string]string, body []byte) (int, []byte, error) {
 	if op.HrefPath == "" {
@@ -538,14 +531,7 @@ func (s *templateStorage) run(ctx context.Context, op *opTemplate, vars map[stri
 	if href == "" {
 		return 0, nil, errors.New("the response has no href at ", op.HrefPath)
 	}
-	limit := int64(adapterMaxMetadataBody)
-	switch op {
-	case &s.tmpl.Get:
-		limit = adapterObjectLimit(ctx)
-	case &s.tmpl.List:
-		limit = adapterMaxListResponse
-	}
-	return s.do(ctx, &opTemplate{Method: op.HrefMethod, URL: href, presigned: true, responseLimit: limit}, vars, body)
+	return s.do(ctx, &opTemplate{Method: op.HrefMethod, URL: href, presigned: true, responseLimit: s.responseLimit(ctx, op)}, vars, body)
 }
 
 func (s *templateStorage) Put(ctx context.Context, name string, data []byte) error {
@@ -677,16 +663,11 @@ func (s *templateStorage) List(ctx context.Context, prefix string) ([]Entry, err
 			entries = append(entries, Entry{Name: name})
 			return
 		}
-		if !strings.HasPrefix(name, want) {
+		name, ok := strings.CutPrefix(name, want)
+		if !ok || name == "" {
 			return
 		}
-		name = strings.TrimPrefix(name, want)
-		if name == "" {
-			return
-		}
-		if cut := strings.Index(name, flatSeparator); cut >= 0 {
-			name = name[:cut]
-		}
+		name, _, _ = strings.Cut(name, flatSeparator)
 		if !seen[name] {
 			seen[name] = true
 			entries = append(entries, Entry{Name: name})

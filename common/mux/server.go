@@ -134,6 +134,11 @@ type ServerWorker struct {
 }
 
 func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
+	if link != nil && link.Writer != nil {
+		bw := buf.NewBufferedWriter(link.Writer)
+		_ = bw.SetBuffered(false)
+		link = &transport.Link{Reader: link.Reader, Writer: bw}
+	}
 	worker := &ServerWorker{
 		dispatcher: d,
 		link:       link,

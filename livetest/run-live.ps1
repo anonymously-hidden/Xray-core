@@ -19,7 +19,7 @@ $serverCfg = @'
     "settings": {"clients": [{"id": "11111111-1111-4111-8111-111111111111"}], "decryption": "none"},
     "streamSettings": {"network": "ws", "wsSettings": {"path": "/r"}}}],
   "outbounds": [{"protocol": "freedom", "tag": "direct",
-    "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
+    "settings": {"firewall": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
 }
 '@
 $clientTpl = @'
@@ -28,8 +28,8 @@ $clientTpl = @'
   "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": 18008, "protocol": "socks",
     "settings": {"auth": "noauth", "udp": false}}],
   "outbounds": [{"tag": "game", "protocol": "vless",
-    "settings": {"vnext": [{"address": "127.0.0.1", "port": 20012,
-      "users": [{"id": "11111111-1111-4111-8111-111111111111", "encryption": "none"}]}]},
+    "settings": {"address": "127.0.0.1", "port": 20012,
+      "id": "11111111-1111-4111-8111-111111111111", "encryption": "none"},
     "streamSettings": {"network": "ws", "wsSettings": {"path": "/r"}},
     "mux": {"enabled": true, "concurrency": 8, "xudpConcurrency": 16},
     "muxResume": {"enabled": __RESUME__}}]

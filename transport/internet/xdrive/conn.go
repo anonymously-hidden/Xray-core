@@ -13,8 +13,7 @@ import (
 
 var placeholderAddr = &net.TCPAddr{IP: net.IP{127, 0, 0, 1}, Port: 0}
 
-// Conn is a session in segments, walWriter and walReader, or in slots,
-// slotWriter and slotReader
+// Conn carries one XDrive session over WAL segments or Drive slots.
 type Conn struct {
 	ctx     context.Context
 	fail    context.CancelCauseFunc // first transport error wins; nil means ordinary cancellation
@@ -37,8 +36,7 @@ type Conn struct {
 
 type connWriter interface {
 	io.Closer
-	// writeUntil returns errWriteStopped, with the bytes it took, once either
-	// channel is closed
+	// writeUntil reports the accepted byte count if a deadline or close interrupts it.
 	writeUntil(p []byte, deadline, closing <-chan struct{}) (int, error)
 }
 
@@ -57,10 +55,10 @@ func newConn(ctx context.Context, storage Storage, writePrefix, readPrefix strin
 	return c
 }
 
-func newSlotConn(ctx context.Context, store *driveStorage, write, read slotTable, p params, first []byte, onClose func()) *Conn {
+func newSlotConn(ctx context.Context, store *driveStorage, write, read slotTable, p params, first []byte, announce chan<- []byte, onClose func()) *Conn {
 	c := baseConn(ctx, onClose)
-	w := newSlotWriter(slotDirection{Conn: c, store: store, table: write, params: p})
-	c.writer, c.reader = w, newSlotReader(slotDirection{Conn: c, store: store, table: read, params: p}, first, w.done)
+	w := newSlotWriter(slotDirection{Conn: c, store: store, table: write, params: p}, announce)
+	c.writer, c.reader = w, newSlotReader(slotDirection{Conn: c, store: store, table: read, params: p}, first, w)
 	return c
 }
 
@@ -158,7 +156,7 @@ func (c *Conn) closeOrdered() error {
 	err := c.writer.Close()
 	if _, slots := c.writer.(*slotWriter); slots {
 		c.publishWG.Wait()
-		c.reader.wait() // Drain through END, including the final watermark.
+		c.reader.wait() // Drain through the peer END.
 		err = context.Cause(c.ctx)
 	} else {
 		defer c.reader.wait() // WAL polling stops on cancellation.
@@ -196,9 +194,8 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// pipeDeadline is a deadline whose wait channel closes when it passes. Setting
-// a new time re-arms it, so a call already waiting on the channel sees the
-// change.
+// pipeDeadline closes a channel when the deadline expires.
+// Rearming an unexpired deadline keeps existing waiters on that channel.
 type pipeDeadline struct {
 	mu      sync.Mutex
 	timer   *time.Timer

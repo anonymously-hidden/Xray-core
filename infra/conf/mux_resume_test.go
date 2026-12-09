@@ -7,6 +7,7 @@ import (
 
 	"github.com/xtls/xray-core/common/mux"
 	. "github.com/xtls/xray-core/infra/conf"
+	vlessoutbound "github.com/xtls/xray-core/proxy/vless/outbound"
 )
 
 func TestMuxResumeConfigDefaults(t *testing.T) {
@@ -43,12 +44,10 @@ func TestMuxResumeRejectsVision(t *testing.T) {
 
 func TestVLessVisionFlowDetect(t *testing.T) {
 	if (&VLessOutboundConfig{Flow: "xtls-rprx-vision"}).HasVisionFlow() != true {
-		t.Fatal("simplified-style vision not detected")
+		t.Fatal("vision flow not detected")
 	}
-	raw := json.RawMessage(`{"flow":"xtls-rprx-vision"}`)
-	vc := &VLessOutboundConfig{Vnext: []*VLessOutboundVnext{{Users: []json.RawMessage{raw}}}}
-	if !vc.HasVisionFlow() {
-		t.Fatal("vnext-style vision not detected")
+	if (&VLessOutboundConfig{Flow: "xtls-rprx-vision-udp443"}).HasVisionFlow() != true {
+		t.Fatal("vision-udp443 flow not detected")
 	}
 	if (&VLessOutboundConfig{}).HasVisionFlow() {
 		t.Fatal("empty config must not report vision")
@@ -81,5 +80,44 @@ func TestMuxResumeBuildFailureDoesNotRegisterPolicy(t *testing.T) {
 	}
 	if p := mux.LookupResumePolicy(tag); p.Enabled {
 		t.Fatal("failed Build() must not register resume policy in global registry")
+	}
+}
+
+func TestMuxResumeWithXDriveSkipsAutoNativeMultiplex(t *testing.T) {
+	tag := "xdrive-legacy-mux-resume-test"
+	defer mux.UnregisterResumePolicy(tag)
+	input := `{
+		"tag": "` + tag + `",
+		"protocol": "vless",
+		"settings": {
+			"address": "127.0.0.1",
+			"port": 443,
+			"id": "27848739-7e62-4138-9fd3-098a63964b6b",
+			"encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+		},
+		"streamSettings": {
+			"network": "xdrive",
+			"xdriveSettings": {"remoteFolder": "f", "service": "local"}
+		},
+		"mux": {"enabled": true, "concurrency": 8},
+		"muxResume": {"enabled": true}
+	}`
+	var c OutboundDetourConfig
+	if err := json.Unmarshal([]byte(input), &c); err != nil {
+		t.Fatal(err)
+	}
+	built, err := c.Build()
+	if err != nil {
+		t.Fatalf("xdrive + legacy mux + muxResume failed to build: %v", err)
+	}
+	proxyCfg, err := built.ProxySettings.GetInstance()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vc := proxyCfg.(*vlessoutbound.Config); vc.Multiplex != nil {
+		t.Fatalf("xdrive with legacy mux enabled must not auto-inject native multiplex (would double-mux): %v", vc.Multiplex)
+	}
+	if p := mux.LookupResumePolicy(tag); !p.Enabled {
+		t.Fatal("resume policy was not registered for xdrive + muxResume outbound")
 	}
 }
