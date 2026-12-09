@@ -13,6 +13,7 @@ import (
 	"errors"
 	stdnet "net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1037,5 +1038,143 @@ func TestClientRejectsOverRangeAck(t *testing.T) {
 	case <-worker.WaitClosed():
 	case <-time.After(3 * time.Second):
 		t.Fatal("client worker must fail closed on over-range Ack")
+	}
+}
+
+type slowInitialDialer struct {
+	stubDialerOK
+	delay time.Duration
+	calls atomic.Int32
+}
+
+func (d *slowInitialDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	if d.calls.Add(1) == 1 {
+		select {
+		case <-time.After(d.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return d.stubDialerOK.Dial(ctx, dest)
+}
+
+func TestSlowInitialDialDoesNotTriggerHalfOpenOrV1Fallback(t *testing.T) {
+	defer mux.HsResetForTest()
+	h := &carrierHarness{disp: echoDispatcher{}}
+	defer h.closeAll()
+
+	policy := testResumePolicy()
+	policy.AckTimeout = 1500 * time.Millisecond
+	tag := "slow-initial-dial-test"
+	defer mux.ClearV2FailsForTest(mux.V2BanKeyForTest(tag, net.DomainAddress("v1.mux.cool")))
+
+	factory := &mux.DialingWorkerFactory{
+		Proxy:       h,
+		Dialer:      &slowInitialDialer{delay: 2500 * time.Millisecond},
+		Strategy:    mux.ClientStrategy{MaxConcurrency: 8},
+		Resume:      policy,
+		OutboundTag: tag,
+	}
+	worker, err := factory.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+
+	appUpR, appUpW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	appDnR, appDnW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
+	})
+	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+		t.Fatal("dispatch rejected")
+	}
+	msg := []byte("hello-across-slow-initial-dial")
+	writeChunk(t, appUpW, msg)
+
+	got := readExactly(t, appDnR, len(msg), testTimeout(10*time.Second))
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echo mismatch: got %q, want %q", got, msg)
+	}
+	if worker.Closed() || worker.IsSuspended() {
+		t.Fatalf("slow initial dial must complete cleanly without suspending or closing (closed=%v suspended=%v)", worker.Closed(), worker.IsSuspended())
+	}
+	h.mu.Lock()
+	srvCount := len(h.servers)
+	h.mu.Unlock()
+	if srvCount != 1 {
+		t.Fatalf("expected 1 carrier server (no spurious half-open redial), got %d", srvCount)
+	}
+}
+
+// blackholeFirstProxy accepts carrier #1's dial, drains its uplink without
+// ever replying (simulating a half-open carrier on initial connect), then
+// delegates subsequent redial carriers to the real harness.
+type blackholeFirstProxy struct {
+	real  *carrierHarness
+	calls atomic.Int32
+}
+
+func (p *blackholeFirstProxy) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+	if p.calls.Add(1) == 1 {
+		conn, err := dialer.Dial(ctx, net.TCPDestination(net.DomainAddress("example.com"), 443))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		// Silently drain uplink while never sending Resume reply or Ack,
+		// until canceled by watchHalfOpen.
+		go func() {
+			for {
+				mb, err := link.Reader.ReadMultiBuffer()
+				if err != nil {
+					return
+				}
+				buf.ReleaseMulti(mb)
+			}
+		}()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return p.real.Process(ctx, link, dialer)
+}
+
+func TestHalfOpenOnInitialCarrierRedialsInsteadOfV1Fallback(t *testing.T) {
+	defer mux.HsResetForTest()
+	h := &carrierHarness{disp: echoDispatcher{}}
+	defer h.closeAll()
+
+	policy := testResumePolicy()
+	policy.AckTimeout = 1500 * time.Millisecond
+	tag := "half-open-initial-redial-test"
+	defer mux.ClearV2FailsForTest(mux.V2BanKeyForTest(tag, net.DomainAddress("v1.mux.cool")))
+
+	factory := &mux.DialingWorkerFactory{
+		Proxy:       &blackholeFirstProxy{real: h},
+		Dialer:      stubDialerOK{},
+		Strategy:    mux.ClientStrategy{MaxConcurrency: 8},
+		Resume:      policy,
+		OutboundTag: tag,
+	}
+	worker, err := factory.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+
+	appUpR, appUpW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	appDnR, appDnW := pipe.New(pipe.WithSizeLimit(64 * 1024))
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
+	})
+	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+		t.Fatal("dispatch rejected")
+	}
+	msg := []byte("survive-half-open-first-carrier")
+	writeChunk(t, appUpW, msg)
+
+	got := readExactly(t, appDnR, len(msg), testTimeout(15*time.Second))
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("echo mismatch after half-open redial: got %q, want %q", got, msg)
 	}
 }

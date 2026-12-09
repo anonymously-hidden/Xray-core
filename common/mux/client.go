@@ -174,8 +174,17 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 	c.redialD = f.Dialer
 	c.redialAddr = target
 	// The initial carrier dials through a probe: only a post-connect
-	// instant death counts toward the v2 ban (see serveCarrier).
-	probe := &banTrackingDialer{Dialer: f.Dialer}
+	// instant death counts toward the v2 ban (see serveCarrier), and
+	// connecting refreshes the half-open clock so slow initial dials get a
+	// full AckTimeout window after the transport is actually up.
+	probe := &banTrackingDialer{
+		Dialer: f.Dialer,
+		onConnect: func() {
+			if c.gate != nil {
+				c.gate.touchAckTime()
+			}
+		},
+	}
 	c.dialProbe = probe
 	if c.gate != nil {
 		c.gate.setOnCarrierError(func() {
@@ -262,6 +271,10 @@ type ClientWorker struct {
 	// counters can't serve: the first payload is stored within ~100ms
 	// while a real-path rejection is still traveling.
 	sawResumeReply atomic.Bool
+	// halfOpenTriggered records that watchHalfOpen unilaterally suspended
+	// the carrier, so serveCarrier never misclassifies that self-initiated
+	// cancel as an old v1 server rejection.
+	halfOpenTriggered atomic.Bool
 	// rebindAcceptedEpoch records the latest client epoch whose positive
 	// Resume reply passed validation, preventing redialAttempt's attempt
 	// timer from canceling an active replay flush.
@@ -668,24 +681,32 @@ func (m *ClientWorker) handleStatusResume(meta *FrameMetadata, reader *buf.Buffe
 	if rp.Token != m.token {
 		return errors.New("resume token mismatch")
 	}
-	m.sawResumeReply.Store(true)
+	prevSaw := m.sawResumeReply.Swap(true)
 	// Any valid Resume reply proves v2 on this tag: clear the fallback
 	// streak (a negative epoch-0 reply counts too — only v2 speaks it).
 	clearV2Fails(m.banKey)
+	curEpoch := m.epoch.Load()
 	if rp.Epoch == 0 {
-		// Negative reply: the server has nothing parked (fresh carrier
-		// raced a park, or a previous park expired). Stay suspended and
-		// keep redialing on cadence; do NOT resume, flush, or clear.
-		select {
-		case m.negReply <- struct{}{}:
-		default:
+		// If the initial carrier never reached the server (no prior Resume
+		// reply, rx==0, and every client frame from seq 1 is still retained),
+		// the server just created a fresh ServerWorker for this token: accept
+		// it and replay from 0 instead of spinning in a negReply loop.
+		if !prevSaw && m.IsSuspended() && rp.RxCount == 0 && m.rx.Value() == 0 && (m.gate == nil || m.gate.ackedCount() == 0) {
+			rp.Epoch = curEpoch
+		} else {
+			// Negative reply: the server has nothing parked (fresh carrier
+			// raced a park, or a previous park expired). Stay suspended and
+			// keep redialing on cadence; do NOT resume, flush, or clear.
+			select {
+			case m.negReply <- struct{}{}:
+			default:
+			}
+			return nil
 		}
-		return nil
 	}
 	// Stale or mismatched epoch reply: only the active attempt's exact epoch
 	// may trigger a replay flush. Also ignore duplicate replies once already
 	// unsuspended (or already accepted for this epoch).
-	curEpoch := m.epoch.Load()
 	if rp.Epoch != curEpoch || !m.IsSuspended() {
 		return nil
 	}

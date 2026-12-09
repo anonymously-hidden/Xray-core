@@ -239,15 +239,27 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	if conn == nil {
+		var dialErr error
 		if err := retry.ExponentialBackoff(5, 200).On(func() error {
+			if err := ctx.Err(); err != nil {
+				dialErr = err
+				return nil
+			}
 			var err error
 			conn, err = dialer.Dial(ctx, rec.Destination)
 			if err != nil {
+				if ctx.Err() != nil {
+					dialErr = err
+					return nil
+				}
 				return err
 			}
 			return nil
 		}); err != nil {
 			return nil, nil, errors.New("failed to find an available destination").Base(err)
+		}
+		if dialErr != nil {
+			return nil, nil, errors.New("failed to find an available destination").Base(dialErr)
 		}
 	}
 	rawConn = conn

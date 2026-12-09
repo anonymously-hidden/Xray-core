@@ -232,6 +232,13 @@ func (g *carrierGate) touchAckTime() {
 // TxCount returns frames assigned so far. Unacked = TxCount - ackedUpTo.
 func (g *carrierGate) TxCount() uint64 { return g.tx.Value() }
 
+// ackedCount returns the cumulative frame count acknowledged and freed.
+func (g *carrierGate) ackedCount() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hashBaseSeq
+}
+
 // UnackedBytes returns retained bytes not yet acknowledged.
 func (g *carrierGate) UnackedBytes() int64 {
 	g.mu.Lock()
@@ -242,8 +249,10 @@ func (g *carrierGate) UnackedBytes() int64 {
 // setSuspended parks forwarding; queued bytes stay stored for replay.
 // Suspending also bumps targetEpoch so any in-flight flushSinceEpoch from
 // a dying carrier aborts instead of unsuspending on the dead carrier.
-func (g *carrierGate) setSuspended(s bool) {
+// Returns true if the suspended state actually changed.
+func (g *carrierGate) setSuspended(s bool) bool {
 	g.mu.Lock()
+	changed := g.suspended != s
 	g.suspended = s
 	if s {
 		g.targetEpoch.Add(1)
@@ -252,6 +261,7 @@ func (g *carrierGate) setSuspended(s bool) {
 	if !s {
 		g.notifyResume()
 	}
+	return changed
 }
 
 // swapTarget repoints the carrier pipe (rebind/adopt) and retires any

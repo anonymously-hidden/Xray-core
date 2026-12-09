@@ -650,6 +650,15 @@ func (w *ServerWorker) run(ctx context.Context) {
 		// The run loop is over: no more deliveries from the old
 		// carrier. Adopters waiting on quiesced may proceed.
 		close(w.quiesced)
+		// Synchronize with any concurrent parkForResume before closing
+		// w.done so monitor() always sees the swapped empty sessionManager
+		// rather than a live manager mid-park.
+		w.rsMu.Lock()
+		td := w.resumeDone
+		parkedOnce := w.parkOnce.Load()
+		token := w.resumeToken
+		hasToken := w.resumeHasToken
+		w.rsMu.Unlock()
 		// Always close w.done when run exits: parkForResume already swapped
 		// sessionManager to an empty manager and the gate uses token-scoped
 		// resumeDone, so closing w.done immediately stops monitor(),
@@ -660,12 +669,6 @@ func (w *ServerWorker) run(ctx context.Context) {
 		// them now); anything else dies with the worker. The parkOnce
 		// re-check covers a park that landed after this run's own call
 		// returned false: the shared done must survive that too.
-		w.rsMu.Lock()
-		td := w.resumeDone
-		parkedOnce := w.parkOnce.Load()
-		token := w.resumeToken
-		hasToken := w.resumeHasToken
-		w.rsMu.Unlock()
 		if td != nil && !parked && !parkedOnce {
 			td.close()
 		}
@@ -757,16 +760,16 @@ func (w *ServerWorker) dispatchLink(ctx context.Context, dest net.Destination) (
 // may be reaped by its monitor while adopted sessions are still live.
 // Returns true when parked.
 func (w *ServerWorker) parkForResume(ctx context.Context) bool {
-	// Another goroutine already parked this worker (read error + write
-	// error + watchdog on a busy death): the park happened, so report
-	// parked — especially run(), which must NOT close the shared done.
-	// Checked before the Size gate: the winner swaps in an empty manager,
-	// so a loser would otherwise exit false on Size()==0.
+	// Acquire rsMu BEFORE checking parkOnce: another goroutine (write error
+	// callback or watchdog) may have set parkOnce=true while still swapping
+	// sessionManager and calling hsPut. Returning early before rsMu unlocks
+	// would let run() close w.done and monitor() close the still-unswapped
+	// sessionManager!
+	w.rsMu.Lock()
+	defer w.rsMu.Unlock()
 	if w.parkOnce.Load() {
 		return true
 	}
-	w.rsMu.Lock()
-	defer w.rsMu.Unlock()
 	if !w.resumeHasToken {
 		return false
 	}
@@ -774,11 +777,7 @@ func (w *ServerWorker) parkForResume(ctx context.Context) bool {
 	if sm.Size() == 0 {
 		return false
 	}
-	// Exactly one park per worker; re-check under the lock against a
-	// park that landed between the Load above and here.
-	if !w.parkOnce.CompareAndSwap(false, true) {
-		return true
-	}
+	w.parkOnce.Store(true)
 	// Seal BEFORE the manager swap and snapshot the exact delivered set:
 	// any frame the old run loop admits after this point drops uncounted
 	// (replayed after rebind) instead of slipping past the snapshot and

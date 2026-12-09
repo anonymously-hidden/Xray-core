@@ -74,18 +74,26 @@ func clearV2Fails(key string) {
 	delete(v2Fails, key)
 }
 
-// banTrackingDialer records whether any dial succeeded. Only post-connect
-// instant deaths count toward the v2 ban: a dial failure during a flap
-// looks identical (tx==0 && rx==0) but is exactly what resume is for.
+// banTrackingDialer records whether any dial succeeded and when it first
+// connected. Only post-connect instant deaths count toward the v2 ban: a dial
+// failure during a flap looks identical (tx==0 && rx==0) but is exactly what
+// resume is for.
 type banTrackingDialer struct {
 	internet.Dialer
-	connected atomic.Bool
+	connected   atomic.Bool
+	connectedAt atomic.Int64
+	onConnect   func()
 }
 
 func (d *banTrackingDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
 	conn, err := d.Dialer.Dial(ctx, dest)
 	if err == nil {
-		d.connected.Store(true)
+		if d.connected.CompareAndSwap(false, true) {
+			d.connectedAt.Store(time.Now().UnixNano())
+			if d.onConnect != nil {
+				d.onConnect()
+			}
+		}
 	}
 	return conn, err
 }
@@ -95,6 +103,17 @@ func (d *banTrackingDialer) Connected() bool {
 		return true
 	}
 	return d.connected.Load()
+}
+
+func (d *banTrackingDialer) ConnectedAt() time.Time {
+	if d == nil {
+		return time.Time{}
+	}
+	ns := d.connectedAt.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // shouldFallbackV1 detects a peer that never spoke v2: the dial
@@ -204,6 +223,7 @@ func (m *ClientWorker) currentDownReader() *buf.BufferedReader {
 
 // serveCarrier pumps one carrier, then suspends+rebinds or closes.
 func (m *ClientWorker) serveCarrier(p proxy.Outbound, d internet.Dialer, uplinkReader buf.Reader, downlinkWriter buf.Writer, target net.Address, useV2 bool) {
+	initialEpoch := m.epoch.Load()
 	outbounds := []*session.Outbound{{
 		Target: net.TCPDestination(target, muxCoolPort),
 	}}
@@ -228,19 +248,29 @@ func (m *ClientWorker) serveCarrier(p proxy.Outbound, d internet.Dialer, uplinkR
 		}
 	}
 
+	if m.done.Done() || m.epoch.Load() != initialEpoch {
+		// A redial attempt already superseded this initial carrier:
+		// never close the worker or touch state it no longer owns.
+		return
+	}
 	if !useV2 || !m.resume.Enabled {
 		common.Must(m.done.Close())
 		return
 	}
 	// Instant-death handshake failure (e.g. old server): fall back so
 	// fresh workers use v1 instead of suspending pointlessly. Ban v2
-	// only on a streak of post-connect deaths: a dial failure during a
-	// flap must never ban the version resume needs.
+	// only on a streak of peer-initiated post-connect deaths: a dial
+	// failure during a flap or a client-side half-open trigger must never
+	// ban the version resume needs.
 	key := m.banKey
 	if key == "" {
 		key = muxCoolAddress.String()
 	}
-	if shouldFallbackV1(m.dialProbe.Connected(), m.sawResumeReply.Load(), time.Since(m.createdAt)) {
+	age := time.Since(m.createdAt)
+	if t := m.dialProbe.ConnectedAt(); !t.IsZero() {
+		age = time.Since(t)
+	}
+	if !m.halfOpenTriggered.Load() && shouldFallbackV1(m.dialProbe.Connected(), m.sawResumeReply.Load(), age) {
 		if m.dialProbe.Connected() && recordV2Fail(key) >= 3 {
 			banV2(key, m.resume.NoV2CacheTTL)
 			// Reset the streak with the ban: v1 workers carry no
@@ -441,7 +471,8 @@ func (m *ClientWorker) attachCarrierSwap(upW buf.Writer, downR buf.Reader) {
 // enterSuspend parks forwarding once; records the deadline on first entry.
 func (m *ClientWorker) enterSuspend() {
 	m.suspMu.Lock()
-	if m.suspendEnd.IsZero() {
+	firstEntry := m.suspendEnd.IsZero()
+	if firstEntry {
 		timeout := m.resume.SuspendTimeout
 		if timeout <= 0 {
 			timeout = 10 * time.Second
@@ -452,10 +483,14 @@ func (m *ClientWorker) enterSuspend() {
 	// Seal first: the reader may be blocked mid-delivery, and any later
 	// admit must drop for replay instead of slipping past the snapshot.
 	m.rx.seal()
+	changed := true
 	if m.gate != nil {
-		m.gate.setSuspended(true)
+		changed = m.gate.setSuspended(true)
 	}
-	errors.LogInfo(context.Background(), "mux resume: suspend worker token ", m.tokenString(), " sessions ", m.sessionManager.Size())
+	if firstEntry || changed {
+		errors.LogInfo(context.Background(), "mux resume: suspend worker token ", m.tokenString(), " sessions ", m.sessionManager.Size())
+	}
+	m.cancelCarrier()
 	m.interruptPipes()
 }
 
@@ -518,6 +553,12 @@ func (m *ClientWorker) watchHalfOpen(p proxy.Outbound, d internet.Dialer, target
 		if m.gate == nil || m.IsSuspended() || m.done.Done() {
 			continue
 		}
+		// Never trip before the initial carrier has finished dialing:
+		// bytes queued in the uplink pipe during TCP/TLS/WS handshake
+		// cannot have been acknowledged yet.
+		if !m.dialProbe.Connected() {
+			continue
+		}
 		timeout := m.resume.AckTimeout
 		if timeout <= 0 {
 			timeout = 4 * time.Second
@@ -527,6 +568,7 @@ func (m *ClientWorker) watchHalfOpen(p proxy.Outbound, d internet.Dialer, target
 		// vetoes (a send after silence hasn't had time to be acked).
 		idle := time.Since(m.gate.lastAckRecv())
 		if halfOpenTripped(m.gate.UnackedBytes(), idle, m.gate.unackedAge(), timeout) {
+			m.halfOpenTriggered.Store(true)
 			m.enterSuspend()
 			m.startSupervisor(p, d, target)
 		}
