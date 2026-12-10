@@ -102,23 +102,30 @@ func (t *serviceTransport) roundTrip(r *http.Request, release func()) (*http.Res
 }
 
 func (t *serviceTransport) watch(ctx context.Context, cancel context.CancelCauseFunc) func(bool) {
-	rescue, _ := ctx.Value(spanRescueKey{}).(func() bool)
+	rescue, _ := ctx.Value(spanRescueKey{}).(spanRescue)
 	gap := t.stall
-	if rescue != nil {
-		gap = min(gap, 5*time.Second)
+	if rescue.eligible != nil {
+		gap = min(gap, driveSpanRescueInterval)
 	}
 	last := time.Now()
 	var mu sync.Mutex
 	go func(next time.Time) {
-		for sleepContext(ctx, time.Until(next)) == nil {
+		promoted := rescue.promoted
+		for waitFor(ctx, time.After(time.Until(next)), promoted) == nil {
+			if isClosedChan(promoted) {
+				promoted = nil
+			}
 			mu.Lock()
-			idle := time.Since(last)
+			now := time.Now()
+			idle := now.Sub(last)
 			switch {
 			case idle < gap:
 				next = last.Add(gap)
-			case idle >= t.stall || rescue != nil && rescue():
+			case idle >= t.stall || rescue.eligible != nil && rescue.eligible():
 				cancel(errStalled)
-			default:
+				mu.Unlock()
+				return
+			case !now.Before(next): // An early promotion check cannot postpone the timer.
 				next = last.Add(min(t.stall, idle+gap))
 			}
 			mu.Unlock()
@@ -238,7 +245,7 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 	if !slices.Equal(tlsConfig.NextProtocol, []string{http3.NextProtoH3}) {
 		h2 := &http.HTTP2Config{SendPingTimeout: 1500 * time.Millisecond, PingTimeout: 2500 * time.Millisecond}
 		if config.GetService() == "google-drive" || config.GetService() == "Google Drive" {
-			h2.SendPingTimeout, h2.PingTimeout = 10*time.Second, driveReconnectGrace
+			h2.SendPingTimeout, h2.PingTimeout = 10*time.Second, 10*time.Second
 		} else if period != 0 {
 			h2.PingTimeout = 0
 		}
