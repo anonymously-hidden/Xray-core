@@ -240,6 +240,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 			var err error
 			conn, err = dialer.Dial(ctx, rec.Destination)
 			if err != nil {
+				conn = nil
 				if ctx.Err() != nil {
 					dialErr = err
 					return nil
@@ -250,7 +251,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		}); err != nil {
 			return nil, nil, errors.New("failed to find an available destination").Base(err)
 		}
-		if conn == nil {
+		if dialErr != nil || conn == nil {
 			return nil, nil, errors.New("failed to find an available destination").Base(dialErr)
 		}
 	}
