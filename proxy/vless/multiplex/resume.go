@@ -62,8 +62,8 @@ func DefaultResumePolicy() ResumePolicy {
 	return ResumePolicy{
 		Enabled:         true,
 		SuspendTimeout:  10 * time.Second,
-		MaxStreamBuffer: 256 * 1024,
-		MaxWorkerBuffer: 4 * 1024 * 1024,
+		MaxStreamBuffer: 4 * 1024 * 1024,
+		MaxWorkerBuffer: 32 * 1024 * 1024,
 		AckEveryMs:      500,
 		RedialDelays:    []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second},
 		NoV2CacheTTL:    10 * time.Minute,
