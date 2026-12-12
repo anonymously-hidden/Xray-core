@@ -463,7 +463,11 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 			target = s
 		}
 		c.RUnlock()
-		if g != nil && meta.Target.Network != net.Network_UDP {
+		isBulk := meta.Option.Has(OptionBulk)
+		if isBulk && target != nil {
+			target.bulk.Store(true)
+		}
+		if g != nil && meta.Target.Network != net.Network_UDP && !isBulk {
 			mb, err := readFullPayload(reader)
 			if err != nil {
 				return err

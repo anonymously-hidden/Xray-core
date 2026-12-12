@@ -39,7 +39,11 @@ type Session struct {
 	createdAt    time.Time
 
 	writingResponse atomic.Bool
+	txBytes         atomic.Int64
+	bulk            atomic.Bool
 }
+
+const bulkGraduateBytes = 256 * 1024
 
 const (
 	outputStarting = iota

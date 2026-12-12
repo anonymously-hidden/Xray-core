@@ -62,8 +62,8 @@ func DefaultResumePolicy() ResumePolicy {
 	return ResumePolicy{
 		Enabled:         true,
 		SuspendTimeout:  10 * time.Second,
-		MaxStreamBuffer: 4 * 1024 * 1024,
-		MaxWorkerBuffer: 32 * 1024 * 1024,
+		MaxStreamBuffer: 512 * 1024,
+		MaxWorkerBuffer: 4 * 1024 * 1024,
 		AckEveryMs:      500,
 		RedialDelays:    []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second},
 		NoV2CacheTTL:    10 * time.Minute,
@@ -333,6 +333,9 @@ func countedFrame(status SessionStatus, opt bitmask.Byte, metaLen int, netByte b
 		return hasNet && netByte != byte(TargetNetworkUDP)
 	case SessionStatusKeep:
 		if !opt.Has(OptionData) {
+			return false
+		}
+		if !opt.Has(OptionSeq) && opt.Has(OptionBulk) {
 			return false
 		}
 		// OptionSeq places sequence bytes at offset 6, not a TargetNetwork byte.
@@ -1649,20 +1652,20 @@ func (m *ClientWorker) IsSuspended() bool {
 
 const youngSessionThreshold = 2 * time.Second
 
-func (m *ClientWorker) fastFailYoungSessions() int {
+func (m *ClientWorker) fastFailNonResumableSessions() int {
 	now := time.Now()
-	var young []*Session
+	var drop []*Session
 	m.Lock()
 	for _, s := range m.sessions {
-		if s.phase == outputOpen && !s.createdAt.IsZero() && now.Sub(s.createdAt) < youngSessionThreshold {
-			young = append(young, s)
+		if s.phase == outputOpen && (s.bulk.Load() || (!s.createdAt.IsZero() && now.Sub(s.createdAt) < youngSessionThreshold)) {
+			drop = append(drop, s)
 		}
 	}
 	m.Unlock()
-	for _, s := range young {
+	for _, s := range drop {
 		s.close(true)
 	}
-	return len(young)
+	return len(drop)
 }
 
 func (m *ClientWorker) enterSuspend() {
@@ -1699,8 +1702,8 @@ func (m *ClientWorker) enterSuspendGuarded(expectedEpoch uint64, checkEpoch bool
 	m.suspMu.Unlock()
 
 	if firstEntry {
-		if dropped := m.fastFailYoungSessions(); dropped > 0 {
-			errors.LogInfo(context.Background(), "multiplex resume: fast-failed ", dropped, " young sessions on token ", tokenString(m.token))
+		if dropped := m.fastFailNonResumableSessions(); dropped > 0 {
+			errors.LogInfo(context.Background(), "multiplex resume: fast-failed ", dropped, " young/bulk sessions on token ", tokenString(m.token))
 		}
 	}
 	active := m.ActiveConnections()

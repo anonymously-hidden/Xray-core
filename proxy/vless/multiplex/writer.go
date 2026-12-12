@@ -67,6 +67,14 @@ func (s *Session) encodeOneFrame(mb *buf.MultiBuffer) (buf.MultiBuffer, error) {
 	frames = append(frames, frame)
 	frames = append(frames, chunk...)
 	meta.Option.Set(OptionData)
+	if stream && meta.SessionStatus == SessionStatusKeep {
+		if c := s.getParent(); c != nil && c.gate.Load() != nil {
+			if s.bulk.Load() || s.txBytes.Add(int64(chunk.Len())) > bulkGraduateBytes {
+				s.bulk.Store(true)
+				meta.Option.Set(OptionBulk)
+			}
+		}
+	}
 	if err := meta.WriteTo(frame); err != nil {
 		buf.ReleaseMulti(frames)
 		return nil, err
