@@ -67,7 +67,7 @@ func DefaultResumePolicy() ResumePolicy {
 		AckEveryMs:      500,
 		RedialDelays:    []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second},
 		NoV2CacheTTL:    10 * time.Minute,
-		AckTimeout:      4 * time.Second,
+		AckTimeout:      8 * time.Second,
 	}
 }
 

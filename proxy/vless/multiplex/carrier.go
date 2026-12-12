@@ -379,6 +379,9 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 	var target *Session
 	data := meta.Option.Has(OptionData)
 	g := c.gate.Load()
+	if g != nil {
+		g.touchAckTime()
+	}
 	if meta.Option.Has(OptionSeq) {
 		var mb buf.MultiBuffer
 		if data {
