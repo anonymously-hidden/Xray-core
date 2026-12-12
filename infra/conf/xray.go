@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/geodata"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core/configpb"
@@ -21,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/proxy/masque"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/inbound"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/transport/internet"
 	"google.golang.org/protobuf/proto"
@@ -109,16 +109,8 @@ func (c *SniffingConfig) Build() (*proxyman.SniffingConfig, error) {
 	}, nil
 }
 
-type MuxConfig struct {
-	Enabled         bool   `json:"enabled"`
-	Concurrency     int16  `json:"concurrency"`
-	XudpConcurrency int16  `json:"xudpConcurrency"`
-	XudpProxyUDP443 string `json:"xudpProxyUDP443"`
-}
-
-// MuxResumeConfig is the opt-in JSON sibling of "mux" (no proto change).
+// MuxResumeConfig is the opt-in JSON sibling for native VLESS multiplex resume (no proto change).
 // Example:
-// "mux": {"enabled": true, "concurrency": 8},
 // "muxResume": {"enabled": true, "suspendTimeoutSec": 10}
 type MuxResumeConfig struct {
 	Enabled           bool `json:"enabled"`
@@ -130,15 +122,15 @@ type MuxResumeConfig struct {
 	NoV2CacheTTLSec   int  `json:"noV2CacheTTLSec"`
 }
 
-// ToPolicy converts JSON config to a mux.ResumePolicy with reviewed defaults.
-func (m *MuxResumeConfig) ToPolicy() mux.ResumePolicy {
-	p := mux.DefaultResumePolicy()
+// ToPolicy converts JSON config to a multiplex.ResumePolicy with reviewed defaults.
+func (m *MuxResumeConfig) ToPolicy() multiplex.ResumePolicy {
+	p := multiplex.DefaultResumePolicy()
 	if m == nil || !m.Enabled {
-		return mux.DisabledPolicy()
+		return multiplex.DisabledPolicy()
 	}
 	p.Enabled = true
 	if m.SuspendTimeoutSec > 0 {
-		// Server parks a session for a fixed 10s (hsTTL in common/mux/resume_handover.go):
+		// Server parks a session for a fixed 10s (hsTTL in proxy/vless/multiplex/resume_handover.go):
 		// waiting longer on the client only retries against an expired park.
 		sec := m.SuspendTimeoutSec
 		if sec > 10 {
@@ -186,21 +178,37 @@ func (m *MuxResumeConfig) ToPolicy() mux.ResumePolicy {
 	return p
 }
 
-// Build creates MultiplexingConfig, Concurrency < 0 completely disables mux.
-func (m *MuxConfig) Build() (*proxyman.MultiplexingConfig, error) {
-	switch m.XudpProxyUDP443 {
-	case "":
-		m.XudpProxyUDP443 = "reject"
-	case "reject", "allow", "skip":
-	default:
-		return nil, errors.New(`unknown "xudpProxyUDP443": `, m.XudpProxyUDP443)
+// XTCPConfig is the opt-in JSON sibling for native VLESS multiplex XTCP (no proto change).
+// Example:
+// "xtcp": {"enabled": true, "fastThreshold": 4, "burstThreshold": 8, "burstWindowMs": 200, "maxReorderBytes": 4194304}
+type XTCPConfig struct {
+	Enabled         bool `json:"enabled"`
+	FastThreshold   int  `json:"fastThreshold"`
+	BurstThreshold  int  `json:"burstThreshold"`
+	BurstWindowMs   int  `json:"burstWindowMs"`
+	MaxReorderBytes int  `json:"maxReorderBytes"`
+}
+
+// ToPolicy converts JSON config to a multiplex.XTCPPolicy with defaults and positive overrides.
+func (c *XTCPConfig) ToPolicy() multiplex.XTCPPolicy {
+	if c == nil || !c.Enabled {
+		return multiplex.XTCPPolicy{}
 	}
-	return &proxyman.MultiplexingConfig{
-		Enabled:         m.Enabled,
-		Concurrency:     int32(m.Concurrency),
-		XudpConcurrency: int32(m.XudpConcurrency),
-		XudpProxyUDP443: m.XudpProxyUDP443,
-	}, nil
+	p := multiplex.DefaultXTCPPolicy()
+	p.Enabled = true
+	if c.FastThreshold > 0 {
+		p.FastThreshold = c.FastThreshold
+	}
+	if c.BurstThreshold > 0 {
+		p.BurstThreshold = c.BurstThreshold
+	}
+	if c.BurstWindowMs > 0 {
+		p.BurstWindow = time.Duration(c.BurstWindowMs) * time.Millisecond
+	}
+	if c.MaxReorderBytes > 0 {
+		p.MaxReorderBytes = int64(c.MaxReorderBytes)
+	}
+	return p
 }
 
 type InboundDetourConfig struct {
@@ -285,7 +293,7 @@ func (c *InboundDetourConfig) Build() (*configpb.InboundHandlerConfig, error) {
 	if _, ok := ts.(*masque.ServerConfig); !ok && receiverSettings.StreamSettings != nil && receiverSettings.StreamSettings.ProtocolName == "masque" {
 		return nil, errors.New("the masque transport can only be used by the masque inbound")
 	}
-	if err := validateXDrive(ts, receiverSettings.StreamSettings, nil, receiverSettings.PortList); err != nil {
+	if err := validateXDrive(ts, receiverSettings.StreamSettings, receiverSettings.PortList); err != nil {
 		return nil, err
 	}
 
@@ -303,8 +311,9 @@ type OutboundDetourConfig struct {
 	Settings       *json.RawMessage `json:"settings"`
 	StreamSetting  *StreamConfig    `json:"streamSettings"`
 	ProxySettings  *json.RawMessage `json:"proxySettings"`
-	MuxSettings    *MuxConfig       `json:"mux,omitempty"`
+	LegacyMux      json.RawMessage  `json:"mux,omitempty"`
 	MuxResume      *MuxResumeConfig `json:"muxResume,omitempty"`
+	XTCP           *XTCPConfig      `json:"xtcp,omitempty"`
 	TargetStrategy string           `json:"targetStrategy"`
 }
 
@@ -343,8 +352,8 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 	return nil
 }
 
-// validateXDrive allows only encrypted VLESS on xdrive, with mux or native multiplex on every client connection.
-func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.MultiplexingConfig, pl *net.PortList) error {
+// validateXDrive allows only encrypted VLESS on xdrive, with native multiplex on every client connection.
+func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortList) error {
 	if ss == nil || ss.ProtocolName != "xdrive" {
 		return nil
 	}
@@ -363,20 +372,11 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 		}
 		// Reverse opens its own multiplexed connection.
 		if account.Reverse == nil {
-			if ms != nil && ms.Enabled {
-				if ms.Concurrency < 0 {
-					return errors.New(`the xdrive transport requires positive mux "concurrency" when "mux" is enabled`)
-				}
-				if ms.XudpProxyUDP443 == "skip" {
-					return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
-				}
-			} else {
-				if c.Multiplex == nil {
-					c.Multiplex = &vless.Multiplex{MaxInnerConns: 128}
-				}
-				if c.Multiplex.XudpProxyUDP443 == "skip" {
-					return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
-				}
+			if c.Multiplex == nil {
+				c.Multiplex = &vless.Multiplex{MaxInnerConns: 128}
+			}
+			if c.Multiplex.XudpProxyUDP443 == "skip" {
+				return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
 			}
 		}
 		if account.Testpre != 0 {
@@ -463,17 +463,14 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 		senderSettings.StreamSettings = ss
 	}
 
-	if c.MuxSettings != nil {
-		ms, err := c.MuxSettings.Build()
-		if err != nil {
-			return nil, errors.New("failed to build Mux config").Base(err)
-		}
-		senderSettings.MultiplexSettings = ms
-	}
-
 	if c.MuxResume != nil && c.MuxResume.Enabled {
 		if c.Tag == "" {
 			return nil, errors.New(`"muxResume.enabled" requires the outbound to have a "tag" (policies are per-tag; untagged would silently do nothing)`)
+		}
+	}
+	if c.XTCP != nil && c.XTCP.Enabled {
+		if c.Tag == "" {
+			return nil, errors.New(`"xtcp.enabled" requires the outbound to have a "tag" (policies are per-tag; untagged would silently do nothing)`)
 		}
 	}
 
@@ -485,9 +482,17 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 	if err != nil {
 		return nil, errors.New("failed to load outbound detour config for protocol ", c.Protocol).Base(err)
 	}
+	if c.LegacyMux != nil {
+		errors.LogWarning(context.Background(), `The legacy "mux" setting is ignored. To enable Multiplex for VLESS or VMess outbounds, use "settings.multiplex". If Multiplex is disabled, Xray will use ordinary outbound connections.`)
+	}
 	if c.MuxResume != nil && c.MuxResume.Enabled {
 		if vc, ok := rawConfig.(*VLessOutboundConfig); ok && vc.HasVisionFlow() {
 			return nil, errors.New(`"muxResume" is useless with "flow":"xtls-rprx-vision": the server restricts Vision mux to UDP-only and breaks the TCP sessions resume protects`)
+		}
+	}
+	if c.XTCP != nil && c.XTCP.Enabled {
+		if vc, ok := rawConfig.(*VLessOutboundConfig); ok && vc.HasVisionFlow() {
+			return nil, errors.New(`"xtcp" is incompatible with "flow":"xtls-rprx-vision": the server restricts Vision mux to UDP-only`)
 		}
 	}
 	ts, err := rawConfig.(Buildable).Build()
@@ -495,18 +500,12 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 		return nil, errors.New("failed to build outbound handler for protocol ", c.Protocol).Base(err)
 	}
 
-	if senderSettings.MultiplexSettings != nil && senderSettings.MultiplexSettings.Enabled {
-		if mp, ok := ts.(interface{ GetMultiplex() *vless.Multiplex }); ok && mp.GetMultiplex() != nil {
-			return nil, errors.New(`cannot enable both outbound "mux" and "settings.multiplex" on the same outbound`)
-		}
-	}
-
 	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "splithttp" {
 		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.MaxInnerConns != 0 {
 			errors.LogWarning(context.Background(), `ATTENTION: Using VLESS Multiplex over XHTTP XMUX`)
 		}
 	}
-	if err := validateXDrive(ts, senderSettings.StreamSettings, senderSettings.MultiplexSettings, nil); err != nil {
+	if err := validateXDrive(ts, senderSettings.StreamSettings, nil); err != nil {
 		return nil, err
 	}
 	if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {
@@ -552,10 +551,16 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 	}
 
 	if c.MuxResume != nil && c.MuxResume.Enabled {
-		if senderSettings.MultiplexSettings == nil || !senderSettings.MultiplexSettings.Enabled {
-			errors.LogWarning(context.Background(), `"muxResume.enabled" on outbound "`, c.Tag, `" has no effect without "mux.enabled"`)
+		if mp, ok := ts.(interface{ GetMultiplex() *vless.Multiplex }); !ok || mp.GetMultiplex() == nil {
+			errors.LogWarning(context.Background(), `"muxResume.enabled" on outbound "`, c.Tag, `" has no effect without "settings.multiplex"`)
 		}
-		mux.RegisterResumePolicy(c.Tag, c.MuxResume.ToPolicy())
+		multiplex.RegisterResumePolicy(c.Tag, c.MuxResume.ToPolicy())
+	}
+	if c.XTCP != nil && c.XTCP.Enabled {
+		if mp, ok := ts.(interface{ GetMultiplex() *vless.Multiplex }); !ok || mp.GetMultiplex() == nil {
+			errors.LogWarning(context.Background(), `"xtcp.enabled" on outbound "`, c.Tag, `" has no effect without "settings.multiplex"`)
+		}
+		multiplex.RegisterXTCPPolicy(c.Tag, c.XTCP.ToPolicy())
 	}
 
 	return &configpb.OutboundHandlerConfig{

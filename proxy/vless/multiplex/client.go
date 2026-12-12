@@ -5,6 +5,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -21,22 +22,32 @@ type Client struct {
 	config *vless.Multiplex
 	tcp    *Pool
 	udp    *Pool
+	xtcp   *xtcpClient
 }
 
 func NewClient(ctx context.Context, config *vless.Multiplex, network string, open func(context.Context) (context.Context, *buf.Link, error)) *Client {
+	return NewClientWithTag(ctx, config, network, "", open)
+}
+
+func NewClientWithTag(ctx context.Context, config *vless.Multiplex, network string, tag string, open func(context.Context) (context.Context, *buf.Link, error)) *Client {
 	c := &Client{config: config}
-	pool := func(maxInnerConns, maxReuseTimes int32) *Pool {
+	policy := LookupResumePolicy(tag)
+	pool := func(maxInnerConns, maxReuseTimes int32, resume ResumePolicy, resumeTag string) *Pool {
 		if network == "xdrive" {
 			maxInnerConns = max(maxInnerConns, 128)
 			maxReuseTimes = 65535
 		}
-		return NewPool(ctx, ClientStrategy{MaxInnerConns: uint32(maxInnerConns), MaxReuseTimes: uint32(maxReuseTimes)}, open)
+		return NewPoolWithResume(ctx, ClientStrategy{MaxInnerConns: uint32(maxInnerConns), MaxReuseTimes: uint32(maxReuseTimes)}, resume, resumeTag, open)
 	}
 	if config.MaxInnerConns > 0 || network == "xdrive" {
-		c.tcp = pool(config.MaxInnerConns, config.MaxReuseTimes)
+		c.tcp = pool(config.MaxInnerConns, config.MaxReuseTimes, policy, tag)
+	}
+	if xtcpPolicy := LookupXTCPPolicy(tag); xtcpPolicy.Enabled {
+		c.xtcp = newXTCPClient(ctx, xtcpPolicy, policy, tag, open)
 	}
 	if config.XudpMaxInnerConns > 0 {
-		c.udp = pool(config.XudpMaxInnerConns, config.XudpMaxReuseTimes)
+		// Keep XUDP strictly on v1 (DisabledPolicy).
+		c.udp = pool(config.XudpMaxInnerConns, config.XudpMaxReuseTimes, DisabledPolicy(), "")
 	}
 	return c
 }
@@ -48,6 +59,9 @@ func (c *Client) Dispatch(ctx context.Context, link *buf.Link) (bool, error) {
 	pool := c.tcp
 	outbounds := session.OutboundsFromContext(ctx)
 	target := outbounds[len(outbounds)-1].Target
+	if target.Network == net.Network_TCP && c.xtcp != nil {
+		return true, c.xtcp.Dispatch(ctx, link)
+	}
 	if target.Network == net.Network_UDP && c.udp != nil {
 		pool = c.udp
 	}
@@ -109,12 +123,19 @@ type Pool struct {
 	opening  chan struct{}
 	workers  []*ClientWorker
 	strategy ClientStrategy
+	resume   ResumePolicy
+	tag      string
 	open     func(context.Context) (context.Context, *buf.Link, error)
 }
 
 // NewPool borrows ctx; open must return a context derived from its input context.
 func NewPool(ctx context.Context, strategy ClientStrategy, open func(context.Context) (context.Context, *buf.Link, error)) *Pool {
-	return &Pool{ctx: ctx, strategy: strategy, open: open}
+	return NewPoolWithResume(ctx, strategy, DisabledPolicy(), "", open)
+}
+
+// NewPoolWithResume creates a Pool with an explicit opt-in resume policy and outbound tag.
+func NewPoolWithResume(ctx context.Context, strategy ClientStrategy, resume ResumePolicy, tag string, open func(context.Context) (context.Context, *buf.Link, error)) *Pool {
+	return &Pool{ctx: ctx, strategy: strategy, resume: resume, tag: tag, open: open}
 }
 
 func (p *Pool) Admit(ctx context.Context, s *Session) error {
@@ -166,8 +187,14 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 	close(p.opening)
 	p.opening = nil
 	var worker *ClientWorker
+	useV2 := false
 	if err == nil {
-		worker = NewClientWorker(physicalCtx, *physicalLink, p.strategy)
+		useV2 = p.resume.Enabled && !isV2Banned(p.tag)
+		if useV2 {
+			worker = newResumableClientWorker(p.ctx, physicalCtx, cancel, *physicalLink, p.strategy, p.resume, p.tag, p.open)
+		} else {
+			worker = NewClientWorker(physicalCtx, *physicalLink, p.strategy)
+		}
 		if !worker.TryAdmit(ctx, s) {
 			err = ctx.Err()
 			if err == nil {
@@ -179,6 +206,9 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 	}
 	p.access.Unlock()
 	if err != nil {
+		if worker != nil {
+			worker.Close()
+		}
 		cancel()
 		if physicalLink != nil {
 			common.Interrupt(physicalLink.Reader)
@@ -187,7 +217,9 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 		return err
 	}
 	context.AfterFunc(worker.ctx, func() {
-		cancel()
+		if !useV2 {
+			cancel()
+		}
 		p.access.Lock()
 		p.workers = slices.DeleteFunc(p.workers, func(current *ClientWorker) bool { return current == worker })
 		p.access.Unlock()
@@ -203,11 +235,28 @@ type ClientStrategy struct {
 type ClientWorker struct {
 	*carrier
 	strategy ClientStrategy
+
+	// Resume v2 fields (zero-cost when resume.Enabled == false).
+	resume              ResumePolicy
+	tag                 string
+	open                func(context.Context) (context.Context, *buf.Link, error)
+	token               [16]byte
+	epoch               atomic.Uint64
+	targetEpoch         atomic.Uint64
+	rebindAcceptedEpoch atomic.Uint64
+	createdAt           time.Time
+	sawResumeReply      atomic.Bool
+	halfOpenTriggered   atomic.Bool
+	supervising         atomic.Bool
+	suspMu              sync.Mutex
+	suspendEnd          time.Time
+	negReply            chan struct{}
+	reboundCh           chan struct{}
 }
 
 func NewClientWorker(ctx context.Context, stream buf.Link, strategy ClientStrategy) *ClientWorker {
 	c := &ClientWorker{carrier: newCarrier(ctx, stream, 16*time.Second, true), strategy: strategy}
-	go c.run(context.Background(), nil)
+	go c.runPhys(context.Background(), 0, stream.Reader, nil, nil)
 	return c
 }
 
@@ -240,13 +289,19 @@ func fetchInput(ctx context.Context, s *Session) {
 
 // TryAdmit publishes this prepared child without input or foreign cleanup.
 func (m *ClientWorker) TryAdmit(ctx context.Context, s *Session) bool {
+	if m.IsSuspended() {
+		return false
+	}
 	m.Lock()
 	defer m.Unlock()
-	if ctx.Err() != nil || m.Closed() || m.count == 65535 ||
+	if ctx.Err() != nil || m.Closed() || m.IsSuspended() || m.count == 65535 ||
 		(m.strategy.MaxInnerConns > 0 && m.active >= int(m.strategy.MaxInnerConns)) ||
 		(m.strategy.MaxReuseTimes > 0 && uint32(m.count) >= m.strategy.MaxReuseTimes) {
 		return false
 	}
 	s.parent, s.ID, s.phase, s.done = m.carrier, m.count+1, outputOpen, make(chan struct{})
+	if g := m.gate.Load(); g != nil {
+		s.setResumeWriter(g)
+	}
 	return m.admitLocked(s)
 }

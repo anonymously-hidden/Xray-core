@@ -22,7 +22,6 @@ import (
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/retry"
@@ -33,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vless/encoding"
 	"github.com/xtls/xray-core/proxy/vless/encryption"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vless/reverse"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
@@ -615,10 +615,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 
 	if request.Command == protocol.RequestCommandMux {
-		worker, err := mux.NewServerWorker(ctx, dispatch, link)
-		if err != nil {
-			return err
-		}
+		worker := multiplex.NewServerWorker(ctx, dispatch.DispatchLink, link)
 		<-worker.WaitClosed()
 		return nil
 	}

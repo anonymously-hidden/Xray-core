@@ -65,7 +65,12 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 	}
 
 	a := server.User.Account.(*vless.MemoryAccount)
-	dialer, _ := session.FullHandlerFromContext(ctx).(internet.Dialer)
+	fullHandler := session.FullHandlerFromContext(ctx)
+	tag := ""
+	if fullHandler != nil {
+		tag = fullHandler.Tag()
+	}
+	dialer, _ := fullHandler.(internet.Dialer)
 	if dialer == nil && (a.Reverse != nil || config.Multiplex != nil) {
 		return nil, errors.New("VLESS Reverse or multiplex requires an outbound dialer")
 	}
@@ -121,7 +126,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		if settings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
 			network = settings.ProtocolName
 		}
-		handler.multiplex = multiplex.NewClient(handler.ctx, config.Multiplex, network,
+		handler.multiplex = multiplex.NewClientWithTag(handler.ctx, config.Multiplex, network, tag,
 			func(ctx context.Context) (context.Context, *buf.Link, error) {
 				return handler.process(ctx, nil, dialer, protocol.RequestCommandMux)
 			})
@@ -245,7 +250,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		}); err != nil {
 			return nil, nil, errors.New("failed to find an available destination").Base(err)
 		}
-		if dialErr != nil {
+		if conn == nil {
 			return nil, nil, errors.New("failed to find an available destination").Base(dialErr)
 		}
 	}
@@ -275,11 +280,7 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 		if target.Network == net.Network_UDP {
 			request.Command = protocol.RequestCommandUDP
 		}
-		if target.Address.Family().IsDomain() && target.Address.Domain() == "v1.mux.cool" {
-			request.Command = protocol.RequestCommandMux
-		} else {
-			request.Address, request.Port = target.Address, target.Port
-		}
+		request.Address, request.Port = target.Address, target.Port
 	}
 
 	requestAddons := &encoding.Addons{

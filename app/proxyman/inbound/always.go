@@ -8,7 +8,6 @@ import (
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
@@ -44,7 +43,6 @@ type AlwaysOnInboundHandler struct {
 	receiverConfig *proxyman.ReceiverConfig
 	proxy          proxy.Inbound
 	workers        []worker
-	mux            *mux.Server
 	tag            string
 }
 
@@ -77,14 +75,13 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 		return nil, err
 	}
 
+	dispatcher := deps.Dispatcher
 	h := &AlwaysOnInboundHandler{
 		receiverConfig: receiverConfig,
 		proxyConfig:    proxyConfig,
 		proxy:          p,
-		mux:            mux.NewServer(deps.Dispatcher),
 		tag:            tag,
 	}
-	dispatcher := h.mux
 
 	uplinkCounter, downlinkCounter := getStatCounter(deps.Policy, deps.Stats, tag)
 
@@ -189,7 +186,6 @@ func (h *AlwaysOnInboundHandler) Close() error {
 		errs = append(errs, worker.Close())
 	}
 	errs = append(errs, common.Close(h.proxy))
-	errs = append(errs, h.mux.Close())
 	if err := errors.Combine(errs...); err != nil {
 		return errors.New("failed to close all resources").Base(err)
 	}

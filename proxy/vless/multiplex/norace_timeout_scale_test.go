@@ -1,6 +1,6 @@
 //go:build !race
 
-package mux_test
+package multiplex_test
 
 import "time"
 

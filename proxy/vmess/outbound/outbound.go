@@ -101,18 +101,9 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 	rec := h.server
 	var conn stat.Connection
 
-	var dialErr error
 	err = retry.ExponentialBackoff(5, 200).On(func() error {
-		if err := ctx.Err(); err != nil {
-			dialErr = err
-			return nil
-		}
 		rawConn, err := dialer.Dial(ctx, rec.Destination)
 		if err != nil {
-			if ctx.Err() != nil {
-				dialErr = err
-				return nil
-			}
 			return err
 		}
 		conn = rawConn
@@ -121,9 +112,6 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 	})
 	if err != nil {
 		return nil, nil, errors.New("failed to find an available destination").Base(err)
-	}
-	if dialErr != nil {
-		return nil, nil, errors.New("failed to find an available destination").Base(dialErr)
 	}
 	if !native {
 		defer conn.Close()
@@ -144,10 +132,6 @@ func (h *Handler) process(ctx context.Context, link *buf.Link, dialer internet.D
 	switch {
 	case native || singleXUDP:
 		request.Command = protocol.RequestCommandMux
-	case target.Address.Family().IsDomain() && target.Address.Domain() == "v1.mux.cool":
-		request.Command = protocol.RequestCommandMux
-		request.Address = nil
-		request.Port = 0
 	case target.Network == net.Network_UDP:
 		request.Command = protocol.RequestCommandUDP
 	}

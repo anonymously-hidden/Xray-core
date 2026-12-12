@@ -10,7 +10,7 @@ import (
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/mux"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 )
 
 // Manager is to manage all outbound handlers.
@@ -62,8 +62,10 @@ func (m *Manager) Close() error {
 	m.running = false
 
 	var errs []error
-	for _, h := range m.taggedHandler {
+	for tag, h := range m.taggedHandler {
 		errs = append(errs, h.Close())
+		multiplex.UnregisterResumePolicy(tag)
+		multiplex.UnregisterXTCPPolicy(tag)
 	}
 
 	for _, h := range m.untaggedHandlers {
@@ -132,7 +134,8 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
 		m.defaultHandler = nil
 	}
-	mux.UnregisterResumePolicy(tag)
+	multiplex.UnregisterResumePolicy(tag)
+	multiplex.UnregisterXTCPPolicy(tag)
 
 	return nil
 }

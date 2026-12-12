@@ -15,7 +15,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
@@ -55,10 +54,6 @@ type Handler struct {
 	streamSettings  *internet.MemoryStreamConfig
 	proxyConfig     proto.Message
 	proxy           proxy.Outbound
-	outboundManager outbound.Manager
-	mux             *mux.ClientManager
-	xudp            *mux.ClientManager
-	udp443          string
 	uplinkCounter   stats.Counter
 	downlinkCounter stats.Counter
 }
@@ -102,75 +97,6 @@ func NewHandler(ctx context.Context, config *configpb.OutboundHandlerConfig, dep
 	if err != nil {
 		return nil, err
 	}
-
-	if h.senderSettings != nil && h.senderSettings.MultiplexSettings != nil {
-		if config := h.senderSettings.MultiplexSettings; config.Enabled {
-			isXDrive := h.streamSettings != nil && h.streamSettings.ProtocolName == "xdrive"
-			if config.Concurrency < 0 {
-				h.mux = &mux.ClientManager{Enabled: false}
-			}
-			if config.Concurrency == 0 {
-				config.Concurrency = 8
-			}
-			if isXDrive && config.Concurrency > 0 && config.Concurrency < 128 {
-				config.Concurrency = 128
-			}
-			if config.Concurrency > 0 {
-				resume := mux.LookupResumePolicy(h.tag)
-				maxConn := uint32(1024)
-				if isXDrive {
-					maxConn = 0
-				}
-				h.mux = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.Concurrency),
-								MaxConnection:  maxConn,
-							},
-							Resume:      resume,
-							OutboundTag: h.tag,
-						},
-					},
-				}
-			}
-			if config.XudpConcurrency < 0 {
-				h.xudp = &mux.ClientManager{Enabled: false}
-			}
-			if config.XudpConcurrency == 0 {
-				h.xudp = nil // same as before
-			}
-			if config.XudpConcurrency > 0 {
-				maxConn := uint32(1024)
-				if isXDrive {
-					maxConn = 0
-				}
-				h.xudp = &mux.ClientManager{
-					Enabled: true,
-					Picker: &mux.IncrementalWorkerPicker{
-						Factory: &mux.DialingWorkerFactory{
-							Proxy:  proxyHandler,
-							Dialer: h,
-							Strategy: mux.ClientStrategy{
-								MaxConcurrency: uint32(config.XudpConcurrency),
-								MaxConnection:  maxConn,
-							},
-							// UDP payloads are never retained or
-							// replayed: resume buys nothing here, so
-							// the XUDP factory stays on v1.
-							Resume:      mux.DisabledPolicy(),
-							OutboundTag: h.tag,
-						},
-					},
-				}
-			}
-			h.udp443 = config.XudpProxyUDP443
-		}
-	}
-
 	h.proxy = proxyHandler
 	h.proxyConfig = proxyConfig
 	return h, nil
@@ -216,38 +142,6 @@ func (h *Handler) Dispatch(ctx context.Context, link *buf.Link) {
 		link.Writer = &buf.EndpointOverrideWriter{Writer: link.Writer, Dest: ob.Target.Address, OriginalDest: ob.OriginalTarget.Address}
 	}
 
-	if h.mux != nil {
-		test := func(err error) {
-			if err != nil {
-				err := errors.New("failed to process mux outbound traffic").Base(err)
-				session.SubmitOutboundErrorToOriginator(ctx, err)
-				errors.LogInfo(ctx, err.Error())
-				common.Interrupt(writer)
-				common.Interrupt(reader)
-			}
-		}
-		if ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
-			switch h.udp443 {
-			case "reject":
-				test(errors.New("XUDP rejected UDP/443 traffic"))
-				return
-			case "skip":
-				goto out
-			}
-		}
-		if h.xudp != nil && ob.Target.Network == net.Network_UDP {
-			if !h.xudp.Enabled {
-				goto out
-			}
-			test(h.xudp.Dispatch(ctx, link))
-			return
-		}
-		if h.mux.Enabled {
-			test(h.mux.Dispatch(ctx, link))
-			return
-		}
-	}
-out:
 	err := h.proxy.Process(ctx, link, h)
 	var completion interface{ DeferWriterClose() bool }
 	if goerrors.As(err, &completion) && completion.DeferWriterClose() {
@@ -347,8 +241,6 @@ func (h *Handler) Start() error {
 
 // Close implements common.Closable.
 func (h *Handler) Close() error {
-	common.Close(h.mux)
-	common.Close(h.xudp)
 	common.Close(h.proxy)
 	return nil
 }

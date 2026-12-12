@@ -1,6 +1,6 @@
 //go:build !muxtrace
 
-package mux
+package multiplex
 
 // No-op trace stubs: production builds pay at most one call per site.
 

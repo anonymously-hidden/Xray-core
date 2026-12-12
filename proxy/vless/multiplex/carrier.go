@@ -4,13 +4,22 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 )
+
+type ackTracker struct {
+	mu       sync.Mutex
+	lastSent uint64
+	lastTime time.Time
+	pending  bool
+}
 
 // Control intents carry no encoded DATA or caller payload.
 type carrier struct {
@@ -28,17 +37,40 @@ type carrier struct {
 	ctx        context.Context
 	cancel     context.CancelCauseFunc
 	timer      *time.Timer
+
+	// Physical carrier tracking for v2 rebind/interrupt without racing on link.
+	physMu     sync.Mutex
+	physLink   buf.Link
+	physCancel context.CancelFunc
+
+	// Resume v2 state (zero-overhead when gate.Load() == nil).
+	gate          atomic.Pointer[carrierGate]
+	rx            rxState
+	ackMu         ackTracker
+	ackIntervalMs int64
+
+	clientWorker *ClientWorker
+	serverWorker *ServerWorker
+	xtcpRx       atomic.Pointer[func(*FrameMetadata, buf.MultiBuffer) error]
+}
+
+func (c *carrier) setXTCPRx(fn func(*FrameMetadata, buf.MultiBuffer) error) {
+	if fn == nil {
+		c.xtcpRx.Store(nil)
+		return
+	}
+	c.xtcpRx.Store(&fn)
 }
 
 func newCarrier(parent context.Context, link buf.Link, idle time.Duration, client bool) *carrier {
 	ctx, cancel := context.WithCancelCause(parent)
 	c := &carrier{
-		sessions: make(map[uint16]*Session, 16), link: link, ctx: ctx, cancel: cancel,
-		client: client,
+		sessions: make(map[uint16]*Session, 16), link: link, physLink: link,
+		ctx: ctx, cancel: cancel, client: client,
 	}
 	c.control = sync.NewCond(&c.RWMutex)
 	c.ready = make(map[uint16]*Session)
-	context.AfterFunc(c.ctx, func() { common.Interrupt(c.link.Reader) })
+	context.AfterFunc(c.ctx, c.interruptPhysReader)
 	c.Lock()
 	checkSize, checkCount := c.active, c.count
 	c.timer = time.AfterFunc(idle, func() {
@@ -47,7 +79,7 @@ func newCarrier(parent context.Context, link buf.Link, idle time.Duration, clien
 		if c.Closed() {
 			return
 		}
-		if c.active == 0 && checkSize == 0 && c.count == checkCount {
+		if c.active == 0 && checkSize == 0 && c.count == checkCount && !c.isGateSuspended() {
 			c.cancel(nil)
 			return
 		}
@@ -58,6 +90,119 @@ func newCarrier(parent context.Context, link buf.Link, idle time.Duration, clien
 	context.AfterFunc(c.ctx, c.shutdown)
 	go c.controlLoop()
 	return c
+}
+
+func (c *carrier) setPhys(link buf.Link, cancel context.CancelFunc) {
+	c.physMu.Lock()
+	c.physLink = link
+	c.physCancel = cancel
+	c.physMu.Unlock()
+}
+
+func (c *carrier) replacePhys(link buf.Link, cancel context.CancelFunc) {
+	c.physMu.Lock()
+	oldLink, oldCancel := c.physLink, c.physCancel
+	c.physLink = link
+	c.physCancel = cancel
+	c.physMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	common.Interrupt(oldLink.Reader)
+	common.Interrupt(oldLink.Writer)
+}
+
+func (c *carrier) cancelPhys() {
+	c.physMu.Lock()
+	cancel := c.physCancel
+	c.physCancel = nil
+	c.physMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *carrier) interruptPhys() {
+	c.physMu.Lock()
+	link := c.physLink
+	c.physMu.Unlock()
+	common.Interrupt(link.Reader)
+	common.Interrupt(link.Writer)
+}
+
+func (c *carrier) interruptPhysReader() {
+	c.physMu.Lock()
+	r := c.physLink.Reader
+	c.physMu.Unlock()
+	common.Interrupt(r)
+}
+
+func (c *carrier) interruptPhysWriter() {
+	c.physMu.Lock()
+	w := c.physLink.Writer
+	c.physMu.Unlock()
+	common.Interrupt(w)
+}
+
+func (c *carrier) isGateSuspended() bool {
+	if g := c.gate.Load(); g != nil {
+		return g.isSuspended()
+	}
+	return false
+}
+
+// maybeSendAck emits Ack{rxCount, tip} throttled via the gate once v2 is active.
+func (c *carrier) maybeSendAck() {
+	g := c.gate.Load()
+	if g == nil {
+		return
+	}
+	intervalMs := c.ackIntervalMs
+	if intervalMs <= 0 {
+		intervalMs = 500
+	}
+	interval := time.Duration(intervalMs) * time.Millisecond
+	now := time.Now()
+	c.ackMu.mu.Lock()
+	count, tip := c.rx.tipSnapshot()
+	advanced := count != c.ackMu.lastSent
+	if advanced && (count-c.ackMu.lastSent >= 8 || now.Sub(c.ackMu.lastTime) >= interval) {
+		c.ackMu.lastSent = count
+		c.ackMu.lastTime = now
+		c.ackMu.mu.Unlock()
+		g.writeAck(count, tip)
+		return
+	}
+	if advanced && !c.ackMu.pending {
+		c.ackMu.pending = true
+		wait := interval - now.Sub(c.ackMu.lastTime)
+		c.ackMu.mu.Unlock()
+		time.AfterFunc(wait, c.sendTrailingAck)
+		return
+	}
+	c.ackMu.mu.Unlock()
+}
+
+func (c *carrier) sendTrailingAck() {
+	if c.Closed() {
+		return
+	}
+	if w := c.serverWorker; w != nil && w.parkOnce.Load() {
+		return
+	}
+	c.ackMu.mu.Lock()
+	c.ackMu.pending = false
+	count, tip := c.rx.tipSnapshot()
+	if count == c.ackMu.lastSent {
+		c.ackMu.mu.Unlock()
+		return
+	}
+	c.ackMu.lastSent = count
+	c.ackMu.lastTime = time.Now()
+	c.ackMu.mu.Unlock()
+	if g := c.gate.Load(); g != nil {
+		g.writeAck(count, tip)
+	}
 }
 
 func (c *carrier) admitLocked(s *Session) bool {
@@ -122,6 +267,24 @@ func (c *carrier) controlLoop() {
 		// Advance the iterator under the lock. Physical sends never hold it.
 		for id, selected := range c.ready {
 			c.Unlock()
+			if g := c.gate.Load(); g != nil {
+				raw, terminal := c.responseTurn(id, selected)
+				var err error
+				if terminal {
+					err = g.WriteMultiBuffer(endFrame(id, selected != nil && selected.endFailed))
+				} else if len(raw) != 0 {
+					err = selected.writeFrames(g, &raw, 0)
+					buf.ReleaseMulti(raw)
+				}
+				if err != nil {
+					c.cancel(err)
+				}
+				c.Lock()
+				if err != nil || c.Closed() {
+					return
+				}
+				continue
+			}
 			c.writeMutex.Lock()
 			var frames buf.MultiBuffer
 			var err error
@@ -180,6 +343,20 @@ func (c *carrier) Close() error {
 	return nil
 }
 
+func (c *carrier) addXTCPActive(delta int) {
+	c.Lock()
+	if !c.Closed() {
+		c.active += delta
+		if c.active < 0 {
+			c.active = 0
+		}
+		if delta > 0 {
+			c.count++
+		}
+	}
+	c.Unlock()
+}
+
 func (c *carrier) shutdown() {
 	c.Lock()
 	c.timer.Stop()
@@ -191,16 +368,97 @@ func (c *carrier) shutdown() {
 	for _, s := range sessions {
 		s.abort()
 	}
-	common.Interrupt(c.link.Writer)
+	if !c.client && (c.serverWorker == nil || !c.serverWorker.parkOnce.Load()) {
+		XTCPManager.detachCarrier(c)
+	}
+	c.cancelPhys()
+	c.interruptPhysWriter()
 }
 
-func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader, accept func(context.Context, *FrameMetadata, *buf.BufferedReader) error) error {
+func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata, reader *buf.BufferedReader, accept func(context.Context, uint64, *FrameMetadata, *buf.BufferedReader) error) error {
 	var target *Session
 	data := meta.Option.Has(OptionData)
+	g := c.gate.Load()
+	if meta.Option.Has(OptionSeq) {
+		var mb buf.MultiBuffer
+		if data {
+			var err error
+			mb, err = readFullPayload(reader)
+			if err != nil {
+				return err
+			}
+		}
+		if g != nil {
+			counted := meta.SessionStatus != SessionStatusKeep || data
+			n, ok := c.rx.admit(gen, counted, meta.SessionID, mb)
+			if !ok {
+				buf.ReleaseMulti(mb)
+				return nil
+			}
+			if counted {
+				dir := "up"
+				if c.client {
+					dir = "down"
+				}
+				traceAdmit(nil, n, meta.SessionID, mb, dir)
+				c.maybeSendAck()
+			}
+		}
+		if c.client {
+			if fn := c.xtcpRx.Load(); fn != nil && *fn != nil {
+				return (*fn)(meta, mb)
+			}
+			buf.ReleaseMulti(mb)
+			return nil
+		}
+		if c.serverWorker != nil {
+			return c.serverWorker.handleServerXTCPFrame(ctx, meta, mb)
+		}
+		buf.ReleaseMulti(mb)
+		return nil
+	}
 	switch meta.SessionStatus {
+	case SessionStatusResume:
+		if c.client {
+			if c.clientWorker != nil {
+				return c.clientWorker.handleClientResumeReply(meta, reader)
+			}
+			return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
+		}
+		if c.serverWorker != nil {
+			return c.serverWorker.handleStatusResume(ctx, meta, reader)
+		}
+		return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
+	case SessionStatusAck:
+		if c.client {
+			if c.clientWorker != nil {
+				return c.clientWorker.handleStatusAck(meta, reader)
+			}
+			return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
+		}
+		if c.serverWorker != nil {
+			return c.serverWorker.handleStatusAck(meta, reader)
+		}
+		return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
 	case SessionStatusNew:
 		if accept != nil {
-			return accept(session.ContextWithIsReverseMux(ctx, false), meta, reader)
+			return accept(session.ContextWithIsReverseMux(ctx, false), gen, meta, reader)
+		}
+		if g != nil && meta.Target.Network != net.Network_UDP {
+			var mb buf.MultiBuffer
+			if data {
+				var err error
+				mb, err = readFullPayload(reader)
+				if err != nil {
+					return err
+				}
+			}
+			if n, ok := c.rx.admit(gen, true, meta.SessionID, mb); ok {
+				traceAdmit(nil, n, meta.SessionID, mb, "down")
+				c.maybeSendAck()
+			}
+			buf.ReleaseMulti(mb)
+			return nil
 		}
 	case SessionStatusKeep:
 		if !data {
@@ -212,10 +470,65 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 			target = s
 		}
 		c.RUnlock()
+		if g != nil && meta.Target.Network != net.Network_UDP {
+			mb, err := readFullPayload(reader)
+			if err != nil {
+				return err
+			}
+			n, ok := c.rx.admit(gen, true, meta.SessionID, mb)
+			if !ok {
+				buf.ReleaseMulti(mb)
+				return nil
+			}
+			dir := "up"
+			if c.client {
+				dir = "down"
+			}
+			traceAdmit(target, n, meta.SessionID, mb, dir)
+			if !found && !c.client {
+				c.unknownEnd(meta.SessionID)
+			}
+			if target == nil || mb.IsEmpty() {
+				buf.ReleaseMulti(mb)
+			} else if werr := target.writePayload(mb); werr != nil {
+				target.Interrupt()
+			}
+			c.maybeSendAck()
+			return nil
+		}
 		if !found && !c.client {
 			c.unknownEnd(meta.SessionID)
 		}
 	case SessionStatusEnd:
+		if g != nil {
+			var mb buf.MultiBuffer
+			if data {
+				var err error
+				mb, err = readFullPayload(reader)
+				if err != nil {
+					return err
+				}
+			}
+			n, ok := c.rx.admit(gen, true, meta.SessionID, mb)
+			if !ok {
+				buf.ReleaseMulti(mb)
+				return nil
+			}
+			dir := "up"
+			if c.client {
+				dir = "down"
+			}
+			traceAdmit(nil, n, meta.SessionID, mb, dir)
+			buf.ReleaseMulti(mb)
+			c.RLock()
+			s := c.sessions[meta.SessionID]
+			c.RUnlock()
+			if s != nil {
+				s.abort()
+			}
+			c.maybeSendAck()
+			return nil
+		}
 		c.RLock()
 		s := c.sessions[meta.SessionID]
 		c.RUnlock()
@@ -224,7 +537,7 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 		}
 	case SessionStatusKeepAlive:
 	default:
-		return errors.New("unknown status: ", meta.SessionStatus)
+		return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
 	}
 	if data {
 		return copyFramePayload(reader, target, meta.Target)
@@ -233,22 +546,189 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 }
 
 func (c *carrier) run(ctx context.Context, accept func(context.Context, *FrameMetadata, *buf.BufferedReader) error) {
+	var acceptGen func(context.Context, uint64, *FrameMetadata, *buf.BufferedReader) error
+	if accept != nil {
+		acceptGen = func(ctx context.Context, _ uint64, meta *FrameMetadata, reader *buf.BufferedReader) error {
+			return accept(ctx, meta, reader)
+		}
+	}
+	c.runPhys(ctx, 0, c.link.Reader, acceptGen, nil)
+}
+
+func (c *carrier) runPhys(physCtx context.Context, gen uint64, physReader buf.Reader, accept func(context.Context, uint64, *FrameMetadata, *buf.BufferedReader) error, runDone chan struct{}) {
+	if runDone != nil {
+		defer close(runDone)
+	}
+	if c.serverWorker != nil {
+		c.runServer(physCtx, gen, physReader, accept)
+		return
+	}
+	if c.clientWorker != nil && c.gate.Load() != nil {
+		c.runClientV2(physCtx, gen, physReader)
+		return
+	}
+	// v1 zero-overhead path.
 	var err error
 	defer func() { c.cancel(err) }()
-	reader := &buf.BufferedReader{Reader: c.link.Reader}
+	reader := &buf.BufferedReader{Reader: physReader}
 	defer func() { buf.ReleaseMulti(reader.Buffer) }()
 	for !c.Closed() {
 		var meta FrameMetadata
-		err = meta.Unmarshal(reader, session.IsReverseMuxFromContext(ctx))
+		err = meta.Unmarshal(reader, session.IsReverseMuxFromContext(physCtx))
 		if errors.Cause(err) == io.EOF {
 			err = nil // clean EOF before the next metadata prefix
 			return
 		}
 		if err == nil {
-			err = frameReadError(c.readFrame(ctx, &meta, reader, accept))
+			err = frameReadError(c.readFrame(physCtx, gen, &meta, reader, accept))
 		}
 		if err != nil {
-			errors.LogInfoInner(ctx, err, "failed to process multiplex frame")
+			errors.LogInfoInner(physCtx, err, "failed to process multiplex frame")
+			return
+		}
+	}
+}
+
+func (c *carrier) runClientV2(physCtx context.Context, gen uint64, physReader buf.Reader) {
+	w := c.clientWorker
+	stopPhys := context.AfterFunc(physCtx, func() { common.Interrupt(physReader) })
+	defer stopPhys()
+	reader := &buf.BufferedReader{Reader: physReader}
+	defer func() { buf.ReleaseMulti(reader.Buffer) }()
+
+	var err error
+	for !c.Closed() {
+		if c.rx.generation() != gen {
+			return
+		}
+		var meta FrameMetadata
+		err = meta.Unmarshal(reader, session.IsReverseMuxFromContext(physCtx))
+		if errors.Cause(err) == io.EOF {
+			err = io.EOF
+			break
+		}
+		if err == nil {
+			err = frameReadError(c.readFrame(physCtx, gen, &meta, reader, nil))
+		}
+		if err != nil {
+			break
+		}
+	}
+
+	if c.Closed() || c.rx.generation() != gen {
+		return
+	}
+	if isNonParkable(err) {
+		errors.LogInfoInner(physCtx, err, "failed to process multiplex frame")
+		c.cancel(err)
+		return
+	}
+	// Instant-death handshake failure before any Resume reply: record v2 failure
+	// streak and fail fast instead of suspending against a non-v2 server.
+	if !w.halfOpenTriggered.Load() && !w.sawResumeReply.Load() && time.Since(w.createdAt) < 5*time.Second {
+		if w.tag != "" && recordV2Fail(w.tag) >= 3 {
+			banV2(w.tag, w.resume.NoV2CacheTTL)
+			clearV2Fails(w.tag)
+		}
+		if errors.Cause(err) == io.EOF {
+			err = nil
+		}
+		c.cancel(err)
+		return
+	}
+	if w.sawResumeReply.Load() && c.ActiveConnections() > 0 {
+		w.enterSuspend()
+		w.startSupervisor()
+		return
+	}
+	if errors.Cause(err) == io.EOF {
+		err = nil
+	} else if err != nil {
+		errors.LogInfoInner(physCtx, err, "failed to process multiplex frame")
+	}
+	c.cancel(err)
+}
+
+func (c *carrier) runServer(physCtx context.Context, gen uint64, physReader buf.Reader, accept func(context.Context, uint64, *FrameMetadata, *buf.BufferedReader) error) {
+	w := c.serverWorker
+	stopPhys := context.AfterFunc(physCtx, func() { common.Interrupt(physReader) })
+	defer stopPhys()
+
+	var err error
+	parked := false
+	defer func() {
+		close(w.quiesced)
+		w.rsMu.Lock()
+		td := w.resumeDone
+		parkedOnce := w.parkOnce.Load()
+		token := w.resumeToken
+		hasToken := w.resumeHasToken
+		w.rsMu.Unlock()
+		c.cancel(err)
+		if td != nil && !parked && !parkedOnce {
+			td.close()
+		}
+		if hasToken {
+			liveRegRemove(token, w)
+		}
+	}()
+
+	reader := &buf.BufferedReader{Reader: physReader}
+	defer func() { buf.ReleaseMulti(reader.Buffer) }()
+
+	// First-frame sniff: Resume marks a v2 carrier; anything else dispatches normally.
+	var first FrameMetadata
+	err = first.Unmarshal(reader, session.IsReverseMuxFromContext(physCtx))
+	if errors.Cause(err) == io.EOF {
+		err = nil
+		return
+	}
+	if err == nil {
+		if first.SessionStatus == SessionStatusResume && first.Option.Has(OptionData) {
+			err = frameReadError(w.handleStatusResume(physCtx, &first, reader))
+		} else {
+			err = frameReadError(c.readFrame(physCtx, gen, &first, reader, accept))
+		}
+	}
+	if err != nil {
+		if !isNonParkable(err) && w.parkForResume(physCtx) {
+			parked = true
+			err = nil
+			return
+		}
+		errors.LogInfoInner(physCtx, err, "failed to process multiplex frame")
+		return
+	}
+
+	for !c.Closed() {
+		if physCtx.Err() != nil {
+			if w.parkForResume(physCtx) {
+				parked = true
+				err = nil
+				return
+			}
+			err = physCtx.Err()
+			return
+		}
+		var meta FrameMetadata
+		err = meta.Unmarshal(reader, session.IsReverseMuxFromContext(physCtx))
+		if errors.Cause(err) == io.EOF {
+			err = nil
+			if w.parkForResume(physCtx) {
+				parked = true
+			}
+			return
+		}
+		if err == nil {
+			err = frameReadError(c.readFrame(physCtx, gen, &meta, reader, accept))
+		}
+		if err != nil {
+			if !isNonParkable(err) && w.parkForResume(physCtx) {
+				parked = true
+				err = nil
+				return
+			}
+			errors.LogInfoInner(physCtx, err, "failed to process multiplex frame")
 			return
 		}
 	}

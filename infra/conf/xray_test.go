@@ -1,6 +1,7 @@
 package conf_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -259,18 +260,17 @@ func TestMultiplexConfig_Build(t *testing.T) {
 
 func TestOutboundMultiplexConfig(t *testing.T) {
 	tests := []struct {
-		name      string
-		legacy    string
-		native    string
-		want      *vless.Multiplex
-		wantErr   bool
-		wantMuxOn bool
+		name   string
+		legacy string
+		native string
+		want   *vless.Multiplex
 	}{
 		{name: "absent"},
-		{name: "legacy enabled", legacy: `{"enabled":true,"concurrency":16}`, wantMuxOn: true},
+		{name: "legacy enabled", legacy: `{"enabled":true,"concurrency":16}`},
 		{name: "legacy disabled", legacy: `{"enabled":false}`},
 		{name: "legacy null", legacy: `null`},
 		{name: "legacy empty", legacy: `{}`},
+		{name: "legacy values are not decoded", legacy: `{"enabled":"ignored","concurrency":"ignored"}`},
 		{name: "empty native object", native: `{}`},
 		{name: "enabled flag alone does not create a pool", native: `{"enabled":true}`},
 		{
@@ -282,16 +282,11 @@ func TestOutboundMultiplexConfig(t *testing.T) {
 			want: &vless.Multiplex{XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},
 		},
 		{
-			name: "legacy enabled with native multiplex rejected", legacy: `{"enabled":true,"concurrency":16}`,
-			native:  `{"maxInnerConns":4,"xudpMaxInnerConns":8,"xudpProxyUDP443":"allow"}`,
-			wantErr: true,
-		},
-		{
-			name: "legacy disabled with native multiplex allowed", legacy: `{"enabled":false}`,
+			name: "native options override legacy", legacy: `{"enabled":true,"concurrency":16}`,
 			native: `{"maxInnerConns":4,"xudpMaxInnerConns":8,"xudpProxyUDP443":"allow"}`,
 			want:   &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "allow"},
 		},
-		{name: "empty native with legacy enabled", legacy: `{"enabled":true}`, native: `{}`, wantMuxOn: true},
+		{name: "empty native with legacy enabled", legacy: `{"enabled":true}`, native: `{}`},
 	}
 	for _, protoName := range []string{"vless", "vmess"} {
 		for _, tc := range tests {
@@ -312,13 +307,17 @@ func TestOutboundMultiplexConfig(t *testing.T) {
 				if err := json.Unmarshal([]byte(input+"}"), &config); err != nil {
 					t.Fatal(err)
 				}
-				built, err := config.Build()
-				if tc.wantErr {
-					if err == nil {
-						t.Fatal("expected build error when both mux and settings.multiplex are enabled")
-					}
-					return
+				if got := string(config.LegacyMux); got != tc.legacy {
+					t.Errorf("legacy mux marker = %q, want %q", got, tc.legacy)
 				}
+				serialized, err := json.Marshal(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if hasMux := bytes.Contains(serialized, []byte(`"mux":`)); hasMux != (tc.legacy != "") {
+					t.Errorf("serialized config changed legacy mux presence: %s", serialized)
+				}
+				built, err := config.Build()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -329,14 +328,6 @@ func TestOutboundMultiplexConfig(t *testing.T) {
 				got := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex }).GetMultiplex()
 				if !proto.Equal(got, tc.want) {
 					t.Errorf("multiplex = %v, want %v", got, tc.want)
-				}
-				senderConfig, err := built.SenderSettings.GetInstance()
-				if err != nil {
-					t.Fatal(err)
-				}
-				gotMuxOn := senderConfig.(*proxyman.SenderConfig).MultiplexSettings != nil && senderConfig.(*proxyman.SenderConfig).MultiplexSettings.Enabled
-				if gotMuxOn != tc.wantMuxOn {
-					t.Errorf("sender MultiplexSettings.Enabled = %v, want %v", gotMuxOn, tc.wantMuxOn)
 				}
 			})
 		}

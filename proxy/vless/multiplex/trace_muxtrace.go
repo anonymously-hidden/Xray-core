@@ -1,12 +1,6 @@
 //go:build muxtrace
 
-package mux
-
-// Content fingerprints for resume diagnosis. Tag-gated: production
-// builds (without muxtrace) link the no-op stubs in trace_notrace.go
-// instead, so the hot path pays one call at most. Counts already agree
-// in the failing windows, so the next discriminator is content: sender
-// tuples at retain time vs receiver tuples at admit time.
+package multiplex
 
 import (
 	"context"
@@ -19,9 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 )
 
-// fpTuple pins one counted frame: its cumulative number, session, the
-// session's byte offset before it, length, payload CRC and direction
-// ("up" client→server, "down" server→client).
 type fpTuple struct {
 	seq uint64
 	sid uint16
@@ -50,9 +41,6 @@ func fpAppendRing(ring []fpTuple, t fpTuple) []fpTuple {
 	return ring
 }
 
-// traceRetain records a sender-side counted frame at store time. ln/crc
-// cover the payload exactly as the production chain sees it (post-meta
-// bytes), so sender and receiver tuples are directly comparable.
 func traceRetain(g *carrierGate, seq uint64, sid uint16, ln int, crc uint32) {
 	traceMu.Lock()
 	defer traceMu.Unlock()
@@ -66,30 +54,25 @@ func traceRetain(g *carrierGate, seq uint64, sid uint16, ln int, crc uint32) {
 	traceSendRing = fpAppendRing(traceSendRing, fpTuple{seq, sid, off, ln, crc, g.dir})
 }
 
-// traceAdmit records a receiver-side counted frame at admit time. s may
-// be nil (unknown session). dir is "down" on the client, "up" on the
-// server.
 func traceAdmit(s *Session, n uint64, sid uint16, mb buf.MultiBuffer, dir string) {
 	ln, crc := fpDigest(mb)
 	traceMu.Lock()
 	defer traceMu.Unlock()
 	var off uint64
 	if s != nil {
+		if sid == 0 {
+			sid = s.ID
+		}
 		off = traceRecvOff[s]
 		traceRecvOff[s] = off + uint64(ln)
 	}
 	traceRecvRing = fpAppendRing(traceRecvRing, fpTuple{n, sid, off, ln, crc, dir})
 }
 
-// traceAdmitGenMismatch fires when admit rejects a stale generation. Any
-// single hit proves the stale-reader race happened (and was contained).
 func traceAdmitGenMismatch(gen, curGen uint64, sealed bool) {
-	errors.LogInfo(context.Background(), "mux trace: stale admit gen ", gen, " cur ", curGen, " sealed ", sealed)
+	errors.LogInfo(context.Background(), "multiplex trace: stale admit gen ", gen, " cur ", curGen, " sealed ", sealed)
 }
 
-// traceReset clears rings and offsets. Called from HsResetForTest so
-// each test starts with clean diagnostic state (rings are process-global
-// and would otherwise mix tuples across tests sharing counter values).
 func traceReset() {
 	traceMu.Lock()
 	defer traceMu.Unlock()
@@ -100,22 +83,15 @@ func traceReset() {
 	traceWrites = map[[2]uint64]int{}
 }
 
-// traceLogRecv dumps the admitted tuples with a prefix and the
-// snapshot value the worker sent (snapRx). Full dump (no 16-cap):
-// used to diff whole chains across a drift.
 func traceLogRecv(prefix string, snapRx uint64) {
 	traceMu.Lock()
 	defer traceMu.Unlock()
-	errors.LogInfo(context.Background(), "mux trace: ", prefix, " snapRx ", snapRx, " recvRing ", len(traceRecvRing))
+	errors.LogInfo(context.Background(), "multiplex trace: ", prefix, " snapRx ", snapRx, " recvRing ", len(traceRecvRing))
 	for _, t := range traceRecvRing {
-		errors.LogInfo(context.Background(), "mux trace: ", prefix, " recv seq ", t.seq, " sid ", t.sid, " off ", t.off, " len ", t.ln, " crc ", t.crc, " dir ", t.dir)
+		errors.LogInfo(context.Background(), "multiplex trace: ", prefix, " recv seq ", t.seq, " sid ", t.sid, " off ", t.off, " len ", t.ln, " crc ", t.crc, " dir ", t.dir)
 	}
 }
 
-// traceDumpAdopt appends both rings to a file (console wrapping mangles
-// long log lines, so file output is the only faithful channel). Append
-// mode: every adopt adds an episode block, so multi-episode runs keep
-// full history instead of overwriting.
 func traceDumpAdopt(path string, snapRx, peerRx uint64) {
 	if path == "" {
 		path = os.Getenv("XRAY_MUXTRACE_ADOPT_LOG")
@@ -162,9 +138,6 @@ func writeTuple(sb *strings.Builder, t fpTuple) {
 	sb.WriteByte('\n')
 }
 
-// traceWriteCount records a successful target write keyed by epoch and
-// seq. Any count above 1 is a live+flush double-cover of the same bytes
-// on one carrier (ERROR): legitimate replays always follow an epoch bump.
 func traceWriteCount(epoch, seq uint64) {
 	traceMu.Lock()
 	defer traceMu.Unlock()
@@ -172,27 +145,23 @@ func traceWriteCount(epoch, seq uint64) {
 	n := traceWrites[k] + 1
 	traceWrites[k] = n
 	if n > 1 {
-		errors.LogInfo(context.Background(), "mux trace: ERROR double write epoch ", epoch, " seq ", seq)
+		errors.LogInfo(context.Background(), "multiplex trace: ERROR double write epoch ", epoch, " seq ", seq)
 	}
 }
 
-// traceLogFlush records the first 8 seqs a flush actually wrote.
 func traceLogFlush(id uint64, label string, seqs []uint64) {
 	n := len(seqs)
 	if n > 8 {
 		seqs = seqs[:8]
 	}
-	errors.LogInfo(context.Background(), "mux trace: flush#", id, " ", label, " flushed ", n, " seqs ", seqs)
+	errors.LogInfo(context.Background(), "multiplex trace: flush#", id, " ", label, " flushed ", n, " seqs ", seqs)
 }
 
-// traceLogSendWindow dumps retained sender tuples around peerRx and is
-// called wherever a flush decision is made. Full window (no ±8 filter)
-// for whole-chain diffs.
 func traceLogSendWindow(prefix string, peerRx uint64) {
 	traceMu.Lock()
 	defer traceMu.Unlock()
-	errors.LogInfo(context.Background(), "mux trace: ", prefix, " peerRx ", peerRx, " sendRing ", len(traceSendRing))
+	errors.LogInfo(context.Background(), "multiplex trace: ", prefix, " peerRx ", peerRx, " sendRing ", len(traceSendRing))
 	for _, t := range traceSendRing {
-		errors.LogInfo(context.Background(), "mux trace: ", prefix, " send seq ", t.seq, " sid ", t.sid, " off ", t.off, " len ", t.ln, " crc ", t.crc, " dir ", t.dir)
+		errors.LogInfo(context.Background(), "multiplex trace: ", prefix, " send seq ", t.seq, " sid ", t.sid, " off ", t.off, " len ", t.ln, " crc ", t.crc, " dir ", t.dir)
 	}
 }

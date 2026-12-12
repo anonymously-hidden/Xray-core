@@ -54,9 +54,9 @@ jobs:
       - name: Check Protobuf
         run: go run ./infra/vprotogen/main.go -mode check -pwd ./
       - name: Check muxtrace Build Tag
-        run: go vet -tags muxtrace ./common/mux/
+        run: go vet -tags muxtrace ./proxy/vless/multiplex/
       - name: Test muxtrace Build Tag
-        run: go test -tags muxtrace ./common/mux/ -run 'TestRxState|TestClientReadLoop|TestResumeE2EMidPayload|TestResumeE2EStaleReaderGen' -count=1
+        run: go test -tags muxtrace ./proxy/vless/multiplex/ -run 'TestRxState|TestClientReadLoop|TestResumeE2EMidPayload|TestResumeE2EStaleReaderGen' -count=1
 
   test:
     needs: check-assets

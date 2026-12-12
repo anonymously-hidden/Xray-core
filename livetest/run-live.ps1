@@ -29,9 +29,9 @@ $clientTpl = @'
     "settings": {"auth": "noauth", "udp": false}}],
   "outbounds": [{"tag": "game", "protocol": "vless",
     "settings": {"address": "127.0.0.1", "port": 20012,
-      "id": "11111111-1111-4111-8111-111111111111", "encryption": "none"},
+      "id": "11111111-1111-4111-8111-111111111111", "encryption": "none",
+      "multiplex": {"maxInnerConns": 8, "xudpMaxInnerConns": 16}},
     "streamSettings": {"network": "ws", "wsSettings": {"path": "/r"}},
-    "mux": {"enabled": true, "concurrency": 8, "xudpConcurrency": 16},
     "muxResume": {"enabled": __RESUME__}}]
 }
 '@

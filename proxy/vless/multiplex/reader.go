@@ -85,3 +85,53 @@ func copyFramePayload(reader *buf.BufferedReader, s *Session, dest net.Destinati
 	}
 	return nil
 }
+
+// readFullPayload reads one complete u16-prefixed frame payload into a single MultiBuffer.
+// Partial or dribbling reads are accumulated until the full payload is received; any premature
+// EOF or read error releases accumulated buffers and returns an error.
+func readFullPayload(reader *buf.BufferedReader) (buf.MultiBuffer, error) {
+	size, err := serial.ReadUint16(reader)
+	if err != nil {
+		return nil, frameReadError(err)
+	}
+	left := int32(size)
+	if left == 0 {
+		return nil, nil
+	}
+	var mb buf.MultiBuffer
+	for left > 0 {
+		part, err := reader.ReadAtMost(left)
+		if err != nil {
+			if part.IsEmpty() || errors.Cause(err) != io.EOF || part.Len() != left {
+				buf.ReleaseMulti(part)
+				buf.ReleaseMulti(mb)
+				return nil, frameReadError(err)
+			}
+		}
+		if part.IsEmpty() {
+			buf.ReleaseMulti(part)
+			continue
+		}
+		left -= part.Len()
+		for i, b := range part {
+			part[i] = nil
+			if b == nil {
+				continue
+			}
+			if b.IsEmpty() {
+				b.Release()
+				continue
+			}
+			if len(mb) > 0 && !mb[len(mb)-1].IsFull() {
+				n, _ := mb[len(mb)-1].Write(b.Bytes())
+				b.Advance(int32(n))
+				if b.IsEmpty() {
+					b.Release()
+					continue
+				}
+			}
+			mb = append(mb, b)
+		}
+	}
+	return mb, nil
+}

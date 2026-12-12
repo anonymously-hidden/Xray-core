@@ -14,12 +14,12 @@ import (
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/encoding"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -253,12 +253,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	link := &buf.Link{Reader: bodyReader, Writer: bodyWriter}
 
 	if request.Command == protocol.RequestCommandMux {
-		worker, err := mux.NewServerWorker(ctx, dispatcher, link)
-		if err != nil {
-			return err
-		}
+		worker := multiplex.NewServerWorker(ctx, dispatcher.DispatchLink, link)
 		<-worker.WaitClosed()
-		return nil
+		return worker.Err()
 	}
 	if err := dispatcher.DispatchLink(ctx, request.Destination(), link); err != nil {
 		return errors.New("failed to dispatch request").Base(err)

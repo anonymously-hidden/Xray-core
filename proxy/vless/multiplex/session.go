@@ -31,6 +31,12 @@ type Session struct {
 	flow      *inboundFlow
 	producer  sync.Mutex
 
+	access       sync.Mutex
+	closed       bool
+	pendingEnd   bool
+	resumeWriter buf.Writer
+	detachCancel context.CancelFunc
+
 	writingResponse atomic.Bool
 }
 
@@ -57,7 +63,21 @@ func NewSession(ctx context.Context, link *buf.Link) *Session {
 // Initiating input is serial; native server callbacks are serialized per offer.
 // Existing producers own DATA through direct physical admission.
 func (s *Session) WriteMultiBuffer(raw buf.MultiBuffer) error {
-	c := s.parent
+	c := s.getParent()
+	if rw := s.getResumeWriter(); rw != nil {
+		if s.isClosed() {
+			buf.ReleaseMulti(raw)
+			return io.ErrClosedPipe
+		}
+		s.producer.Lock()
+		defer s.producer.Unlock()
+		if s.isClosed() {
+			buf.ReleaseMulti(raw)
+			return io.ErrClosedPipe
+		}
+		defer func() { buf.ReleaseMulti(raw) }()
+		return s.writeFrames(rw, &raw, 0)
+	}
 	c.RLock()
 	live := !c.Closed() && s.phase == outputOpen && c.sessions[s.ID] == s
 	c.RUnlock()
@@ -96,12 +116,13 @@ func (s *Session) writePayload(data buf.MultiBuffer) error {
 	// The flow validates server admission for this immutable binding.
 	x := s.flow
 	if x == nil {
-		s.parent.RLock()
+		c := s.getParent()
+		c.RLock()
 		live := s.phase == outputOpen || s.phase == outputStarting
 		if live {
 			s.writingResponse.Store(true)
 		}
-		s.parent.RUnlock()
+		c.RUnlock()
 		if !live {
 			buf.ReleaseMulti(data)
 			return io.ErrClosedPipe
@@ -117,7 +138,7 @@ func (s *Session) writePayload(data buf.MultiBuffer) error {
 }
 
 func (s *Session) Close() error {
-	if s.parent.client {
+	if s.getParent().client {
 		s.close(true)
 		return nil
 	}
@@ -126,7 +147,7 @@ func (s *Session) Close() error {
 	s.close(false)
 	return nil
 }
-func (s *Session) Interrupt()                  { s.close(true) }
+func (s *Session) Interrupt() { s.close(true) }
 func (s *Session) WaitClosed() <-chan struct{} { return s.done }
 
 func (s *Session) CloseWithError(err error) { s.close(err != nil) }
@@ -135,39 +156,82 @@ func (s *Session) close(failed bool) { s.seal(failed, true) }
 func (s *Session) abort()            { s.seal(false, false) }
 
 func (s *Session) seal(failed, local bool) {
-	c, x := s.parent, s.flow
+	x := s.flow
 	if x != nil {
 		x.access.Lock()
 		defer x.access.Unlock()
 	}
-	c.Lock()
-	s.closeLocked(x, failed, local)
-	c.Unlock()
+	var parkedEnd buf.Writer
+	for {
+		c := s.getParent()
+		c.Lock()
+		if s.getParent() == c {
+			parkedEnd = s.closeLockedWithParkedEnd(x, failed, local)
+			c.Unlock()
+			break
+		}
+		c.Unlock()
+	}
+	if parkedEnd != nil {
+		go func() {
+			_ = parkedEnd.WriteMultiBuffer(endFrame(s.ID, failed))
+		}()
+	}
 }
 
 // closeLocked seals the logical route under flow/carrier ownership. The role's
 // producer or carrier sender owns END; the first local failure flag is immutable.
 func (s *Session) closeLocked(x *inboundFlow, failed, local bool) {
-	c := s.parent
+	if parkedEnd := s.closeLockedWithParkedEnd(x, failed, local); parkedEnd != nil {
+		go func() {
+			_ = parkedEnd.WriteMultiBuffer(endFrame(s.ID, failed))
+		}()
+	}
+}
+
+func (s *Session) closeLockedWithParkedEnd(x *inboundFlow, failed, local bool) buf.Writer {
+	c := s.getParent()
 	first := s.phase != outputDone
 	// A borrowed peer pointer must not rewrite a client's first terminal state.
 	if !first && (local || c.client) {
-		return
+		return nil
 	}
 	registered := c.sessions[s.ID] == s
 	if s.phase == outputOpen && registered {
 		c.active--
 	}
 	s.phase = outputDone
+	var parkedEnd buf.Writer
 	// A terminal row retained in the registry owns a pending END.
+	pendingEnd := false
 	if registered && local && !c.Closed() {
 		s.endFailed = failed
+		pendingEnd = true
 		c.queueReadyLocked(s)
 	} else if registered {
 		delete(c.ready, s.ID)
 		delete(c.sessions, s.ID)
+		s.access.Lock()
+		s.pendingEnd = false
+		s.access.Unlock()
+	} else if local && first {
+		if rw := s.getResumeWriter(); rw != nil {
+			s.endFailed = failed
+			parkedEnd = rw
+		}
 	}
 	if first {
+		s.access.Lock()
+		s.closed = true
+		if pendingEnd {
+			s.pendingEnd = true
+		}
+		cancel := s.detachCancel
+		s.detachCancel = nil
+		s.access.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		if s.done != nil {
 			close(s.done)
 		}
@@ -186,6 +250,82 @@ func (s *Session) closeLocked(x *inboundFlow, failed, local bool) {
 			x.requestWake.Broadcast()
 		}
 	}
+	return parkedEnd
+}
+
+func (s *Session) isClosed() bool {
+	s.access.Lock()
+	closed := s.closed
+	s.access.Unlock()
+	return closed
+}
+
+func (s *Session) getParent() *carrier {
+	s.access.Lock()
+	c := s.parent
+	s.access.Unlock()
+	return c
+}
+
+func (s *Session) setDetachCancel(cancel context.CancelFunc) {
+	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	s.detachCancel = cancel
+	s.access.Unlock()
+}
+
+func (s *Session) setResumeWriter(w buf.Writer) {
+	s.access.Lock()
+	s.resumeWriter = w
+	s.access.Unlock()
+}
+
+func (s *Session) resumeWriterLocked() buf.Writer {
+	return s.resumeWriter
+}
+
+func (s *Session) getResumeWriter() buf.Writer {
+	s.access.Lock()
+	w := s.resumeWriter
+	s.access.Unlock()
+	return w
+}
+
+func (s *Session) reparent(newParent *carrier) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.closed && !s.pendingEnd {
+		return false
+	}
+	s.parent = newParent
+	return true
+}
+
+func (s *Session) hasPendingEnd() bool {
+	s.access.Lock()
+	pending := s.pendingEnd
+	s.access.Unlock()
+	return pending
+}
+
+func (s *Session) isReadyToWrite() bool {
+	if x := s.flow; x != nil {
+		x.access.Lock()
+		defer x.access.Unlock()
+	}
+	c := s.getParent()
+	if c == nil {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+	return s.phase == outputDone || s.packetReady()
 }
 
 var XUDPManager = struct {
