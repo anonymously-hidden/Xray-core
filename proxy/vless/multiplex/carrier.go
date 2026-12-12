@@ -392,7 +392,7 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 			}
 		}
 		if g != nil {
-			counted := meta.SessionStatus != SessionStatusKeep || data
+			counted := (meta.SessionStatus != SessionStatusKeep || data) && !(meta.SessionStatus == SessionStatusKeep && meta.Option.Has(OptionBulk))
 			n, ok := c.rx.admit(gen, counted, meta.SessionID, mb)
 			if !ok {
 				buf.ReleaseMulti(mb)

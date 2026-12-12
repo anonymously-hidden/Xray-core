@@ -335,7 +335,7 @@ func countedFrame(status SessionStatus, opt bitmask.Byte, metaLen int, netByte b
 		if !opt.Has(OptionData) {
 			return false
 		}
-		if !opt.Has(OptionSeq) && opt.Has(OptionBulk) {
+		if opt.Has(OptionBulk) {
 			return false
 		}
 		// OptionSeq places sequence bytes at offset 6, not a TargetNetwork byte.
