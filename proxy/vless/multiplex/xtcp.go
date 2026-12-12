@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -502,8 +503,27 @@ func (xc *xtcpClient) handleDownlink(meta *FrameMetadata, mb buf.MultiBuffer) er
 		buf.ReleaseMulti(mb)
 		return nil
 	}
+	if meta.Option.Has(OptionBulk) && s.bulkBound.CompareAndSwap(false, true) {
+		go s.bindBulkLane()
+	}
 	s.pushDownlink(meta.Seq, mb, meta.SessionStatus == SessionStatusEnd)
 	return nil
+}
+
+func (s *xtcpClientStream) bindBulkLane() {
+	w, err := s.xc.lanes[xtcpLaneBulk].getOrOpen(s.xc.ctx, s.xc)
+	if err != nil {
+		return
+	}
+	if !s.bindCarrier(w.carrier) {
+		return
+	}
+	bindMeta := FrameMetadata{
+		SessionStatus: SessionStatusKeep,
+		Option:        OptionSeq | OptionBulk,
+		GlobalID:      s.id,
+	}
+	_ = writeXTCPToCarrier(w.carrier, bindMeta, nil)
 }
 
 func (xc *xtcpClient) Dispatch(ctx context.Context, link *buf.Link) error {
@@ -558,8 +578,10 @@ type xtcpClientStream struct {
 	txSeq      uint64
 	classifier xtcpLaneClassifier
 
-	boundMu sync.Mutex
-	bound   map[*carrier]struct{}
+	boundMu     sync.Mutex
+	bound       map[*carrier]struct{}
+	boundClosed bool
+	bulkBound   atomic.Bool
 
 	rxMu     sync.Mutex
 	rxCond   *sync.Cond
@@ -570,13 +592,18 @@ type xtcpClientStream struct {
 	rxErr    error
 }
 
-func (s *xtcpClientStream) bindCarrier(c *carrier) {
+func (s *xtcpClientStream) bindCarrier(c *carrier) bool {
 	s.boundMu.Lock()
+	if s.boundClosed {
+		s.boundMu.Unlock()
+		return false
+	}
 	if _, ok := s.bound[c]; !ok {
 		s.bound[c] = struct{}{}
 		c.addXTCPActive(1)
 	}
 	s.boundMu.Unlock()
+	return true
 }
 
 func (s *xtcpClientStream) isBound(c *carrier) bool {
@@ -589,6 +616,7 @@ func (s *xtcpClientStream) isBound(c *carrier) bool {
 func (s *xtcpClientStream) cleanup() {
 	s.abort(io.ErrClosedPipe)
 	s.boundMu.Lock()
+	s.boundClosed = true
 	for c := range s.bound {
 		c.addXTCPActive(-1)
 	}
@@ -983,12 +1011,12 @@ func (f *xtcpFlow) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		isBulk := f.classifier.classify(time.Now(), int(chunk.Len()))
 		f.txMu.Unlock()
 
-		c, usedBulk := f.pickDownlinkCarrier(isBulk)
+		c, _ := f.pickDownlinkCarrier(isBulk)
 		if c == nil {
 			releaseMultiSlice(chunks[i:])
 			return io.ErrClosedPipe
 		}
-		if err := writeXTCPToCarrier(c, xtcpKeepMeta(f.id, seq, usedBulk), chunk); err != nil {
+		if err := writeXTCPToCarrier(c, xtcpKeepMeta(f.id, seq, isBulk), chunk); err != nil {
 			releaseMultiSlice(chunks[i+1:])
 			return err
 		}
@@ -1025,7 +1053,7 @@ func (w *ServerWorker) handleServerXTCPFrame(ctx context.Context, meta *FrameMet
 	XTCPManager.ensureSweeperLocked()
 	f := XTCPManager.Map[meta.GlobalID]
 	if f == nil {
-		if meta.SessionStatus == SessionStatusEnd {
+		if meta.SessionStatus == SessionStatusEnd || (meta.SessionStatus == SessionStatusKeep && !meta.Option.Has(OptionData)) {
 			XTCPManager.Unlock()
 			buf.ReleaseMulti(mb)
 			return nil
@@ -1050,6 +1078,11 @@ func (w *ServerWorker) handleServerXTCPFrame(ctx context.Context, meta *FrameMet
 	}
 	f.lastActive = time.Now()
 	f.bindLaneLocked(xtcpLaneIdx(meta.Option.Has(OptionBulk)), w.carrier)
+	if meta.SessionStatus == SessionStatusKeep && !meta.Option.Has(OptionData) {
+		f.mu.Unlock()
+		buf.ReleaseMulti(mb)
+		return nil
+	}
 
 	ready, eof, err := f.reorder.Push(meta.Seq, mb, meta.SessionStatus == SessionStatusEnd)
 	if err != nil {
