@@ -36,6 +36,7 @@ type Session struct {
 	pendingEnd   bool
 	resumeWriter buf.Writer
 	detachCancel context.CancelFunc
+	createdAt    time.Time
 
 	writingResponse atomic.Bool
 }
@@ -52,7 +53,7 @@ func NewSession(ctx context.Context, link *buf.Link) *Session {
 	target := outbounds[len(outbounds)-1].Target
 	s := &Session{
 		input: link.Reader, output: link.Writer, target: target,
-		globalID: xudp.GetGlobalID(ctx), first: true,
+		globalID: xudp.GetGlobalID(ctx), first: true, createdAt: time.Now(),
 	}
 	if session.IsReverseMuxFromContext(ctx) {
 		s.inbound = session.InboundFromContext(ctx)

@@ -272,6 +272,9 @@ func (c *carrier) controlLoop() {
 				} else if len(raw) != 0 {
 					err = selected.writeFrames(g, &raw, 0)
 					buf.ReleaseMulti(raw)
+					if err == io.ErrClosedPipe && selected.isClosed() && !c.Closed() {
+						err = nil
+					}
 				}
 				if err != nil {
 					c.cancel(err)
@@ -629,7 +632,12 @@ func (c *carrier) runClientV2(physCtx context.Context, gen uint64, physReader bu
 
 func (c *carrier) runServer(physCtx context.Context, gen uint64, physReader buf.Reader, accept func(context.Context, uint64, *FrameMetadata, *buf.BufferedReader) error) {
 	w := c.serverWorker
-	stopPhys := context.AfterFunc(physCtx, func() { common.Interrupt(physReader) })
+	stopPhys := context.AfterFunc(physCtx, func() {
+		common.Interrupt(physReader)
+		if !w.parkForResume(physCtx) {
+			c.cancel(physCtx.Err())
+		}
+	})
 	defer stopPhys()
 
 	var err error

@@ -125,7 +125,19 @@ type Pool struct {
 	resume   ResumePolicy
 	tag      string
 	open     func(context.Context) (context.Context, *buf.Link, error)
+
+	standby        *standbyLink
+	standbyDialing bool
 }
+
+type standbyLink struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	link   *buf.Link
+	timer  *time.Timer
+}
+
+const standbyTTL = 30 * time.Second
 
 // NewPool borrows ctx; open must return a context derived from its input context.
 func NewPool(ctx context.Context, strategy ClientStrategy, open func(context.Context) (context.Context, *buf.Link, error)) *Pool {
@@ -189,7 +201,7 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 	if err == nil {
 		useV2 = p.resume.Enabled && !isV2Banned(p.tag)
 		if useV2 {
-			worker = newResumableClientWorker(p.ctx, physicalCtx, cancel, *physicalLink, p.strategy, p.resume, p.tag, p.open)
+			worker = newResumableClientWorker(p.ctx, physicalCtx, cancel, *physicalLink, p.strategy, p.resume, p.tag, p.open, p)
 		} else {
 			worker = NewClientWorker(physicalCtx, *physicalLink, p.strategy)
 		}
@@ -203,6 +215,9 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 		}
 	}
 	p.access.Unlock()
+	if err == nil && useV2 {
+		p.ensureStandby()
+	}
 	if err != nil {
 		if worker != nil {
 			worker.Close()
@@ -218,11 +233,119 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 		if !useV2 {
 			cancel()
 		}
+		var stale *standbyLink
 		p.access.Lock()
 		p.workers = slices.DeleteFunc(p.workers, func(current *ClientWorker) bool { return current == worker })
+		if len(p.workers) == 0 {
+			stale = p.standby
+			p.standby = nil
+		}
 		p.access.Unlock()
+		closeStandby(stale)
 	})
 	return nil
+}
+
+func closeLink(cancel context.CancelFunc, link *buf.Link) {
+	if cancel != nil {
+		cancel()
+	}
+	if link != nil {
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+	}
+}
+
+func dialWithTimeout(parent context.Context, timeout time.Duration, open func(context.Context) (context.Context, *buf.Link, error)) (context.Context, context.CancelFunc, *buf.Link, error) {
+	dialCtx, cancel := context.WithCancel(parent)
+	timer := time.AfterFunc(timeout, cancel)
+	physCtx, physLink, err := open(dialCtx)
+	if !timer.Stop() && err == nil {
+		err = context.DeadlineExceeded
+	}
+	return physCtx, cancel, physLink, err
+}
+
+func closeStandby(sb *standbyLink) {
+	if sb == nil {
+		return
+	}
+	if sb.timer != nil {
+		sb.timer.Stop()
+	}
+	closeLink(sb.cancel, sb.link)
+}
+
+func (p *Pool) hasStandby() bool {
+	p.access.Lock()
+	ok := p.standby != nil && p.standby.ctx.Err() == nil
+	p.access.Unlock()
+	return ok
+}
+
+func (p *Pool) takeStandby() (context.Context, context.CancelFunc, *buf.Link, bool) {
+	p.access.Lock()
+	sb := p.standby
+	p.standby = nil
+	p.access.Unlock()
+	if sb == nil {
+		return nil, nil, nil, false
+	}
+	if sb.timer != nil {
+		sb.timer.Stop()
+	}
+	if sb.ctx.Err() != nil {
+		closeStandby(sb)
+		return nil, nil, nil, false
+	}
+	return sb.ctx, sb.cancel, sb.link, true
+}
+
+func (p *Pool) ensureStandby() {
+	if p == nil || !p.resume.Enabled || isV2Banned(p.tag) || p.open == nil || p.ctx.Err() != nil {
+		return
+	}
+	p.access.Lock()
+	if p.standbyDialing || (p.standby != nil && p.standby.ctx.Err() == nil) || len(p.workers) == 0 {
+		p.access.Unlock()
+		return
+	}
+	stale := p.standby
+	p.standby = nil
+	p.standbyDialing = true
+	p.access.Unlock()
+	closeStandby(stale)
+
+	go func() {
+		physCtx, sbCancel, physLink, err := dialWithTimeout(p.ctx, 8*time.Second, p.open)
+		if err != nil || physLink == nil || p.ctx.Err() != nil {
+			closeLink(sbCancel, physLink)
+			p.access.Lock()
+			p.standbyDialing = false
+			p.access.Unlock()
+			return
+		}
+		sb := &standbyLink{ctx: physCtx, cancel: sbCancel, link: physLink}
+		p.access.Lock()
+		p.standbyDialing = false
+		if p.ctx.Err() != nil || len(p.workers) == 0 || p.standby != nil {
+			p.access.Unlock()
+			closeStandby(sb)
+			return
+		}
+		sb.timer = time.AfterFunc(standbyTTL, func() {
+			p.access.Lock()
+			if p.standby == sb {
+				p.standby = nil
+				p.access.Unlock()
+				closeStandby(sb)
+				return
+			}
+			p.access.Unlock()
+		})
+		p.standby = sb
+		p.access.Unlock()
+	}()
 }
 
 type ClientStrategy struct {
@@ -236,6 +359,7 @@ type ClientWorker struct {
 
 	resume              ResumePolicy
 	tag                 string
+	pool                *Pool
 	open                func(context.Context) (context.Context, *buf.Link, error)
 	token               [16]byte
 	epoch               atomic.Uint64

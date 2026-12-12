@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/bitmask"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -548,7 +547,7 @@ type carrierGate struct {
 	hashTipSeq     uint64
 	hashBase       uint64
 	hashBaseSeq    uint64
-	onCarrierError func()
+	onCarrierError func(uint64)
 
 	// flushMu serializes rebind flushes against live writers' coverage check+write.
 	flushMu     sync.Mutex
@@ -666,6 +665,18 @@ func (g *carrierGate) swapTarget(t buf.Writer) uint64 {
 	ep := g.targetEpoch.Add(1)
 	g.mu.Unlock()
 	return ep
+}
+
+func (g *carrierGate) swapTargetIfSuspended(t buf.Writer) (uint64, bool) {
+	g.mu.Lock()
+	if !g.suspended {
+		g.mu.Unlock()
+		return 0, false
+	}
+	g.target = t
+	ep := g.targetEpoch.Add(1)
+	g.mu.Unlock()
+	return ep, true
 }
 
 func (g *carrierGate) gateLabel() string {
@@ -829,6 +840,19 @@ func (g *carrierGate) writeCounted(mb buf.MultiBuffer) error {
 	}
 }
 
+func rawToMultiBuffer(raw []byte) buf.MultiBuffer {
+	if len(raw) <= buf.Size {
+		return buf.MultiBuffer{buf.FromBytes(raw)}
+	}
+	mb := make(buf.MultiBuffer, 0, (len(raw)+buf.Size-1)/buf.Size)
+	for len(raw) > 0 {
+		n := min(len(raw), buf.Size)
+		mb = append(mb, buf.FromBytes(raw[:n]))
+		raw = raw[n:]
+	}
+	return mb
+}
+
 func (g *carrierGate) forwardRetained(seq uint64) error {
 	for {
 		g.mu.Lock()
@@ -867,14 +891,18 @@ func (g *carrierGate) forwardRetained(seq uint64) error {
 		}
 		target := g.target
 		epoch := g.targetEpoch.Load()
+		hasHandler := g.onCarrierError != nil
 		g.mu.Unlock()
 		raw, ok := g.rawCopyOf(seq)
 		if !ok {
 			g.flushMu.Unlock()
 			return nil
 		}
-		if err := target.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(raw)}); err != nil {
+		if err := target.WriteMultiBuffer(rawToMultiBuffer(raw)); err != nil {
 			g.flushMu.Unlock()
+			if !hasHandler {
+				return err
+			}
 			g.requestSuspendForEpoch(epoch)
 			continue
 		}
@@ -884,7 +912,7 @@ func (g *carrierGate) forwardRetained(seq uint64) error {
 	}
 }
 
-func (g *carrierGate) setOnCarrierError(f func()) {
+func (g *carrierGate) setOnCarrierError(f func(uint64)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.onCarrierError = f
@@ -965,13 +993,14 @@ func (g *carrierGate) requestSuspendForEpoch(epoch uint64) {
 		return
 	}
 	f := g.onCarrierError
+	var nextEpoch uint64
 	if f != nil {
 		g.suspended = true
-		g.targetEpoch.Add(1)
+		nextEpoch = g.targetEpoch.Add(1)
 	}
 	g.mu.Unlock()
 	if f != nil {
-		go f()
+		go f(nextEpoch)
 	}
 }
 
@@ -1007,20 +1036,31 @@ func (g *carrierGate) waitResume() error {
 }
 
 func (g *carrierGate) forwardUncounted(mb buf.MultiBuffer) error {
+	g.flushMu.Lock()
 	g.mu.Lock()
 	if g.isDoneLocked() {
 		g.mu.Unlock()
+		g.flushMu.Unlock()
 		buf.ReleaseMulti(mb)
 		return io.ErrClosedPipe
 	}
 	if g.suspended {
 		g.mu.Unlock()
+		g.flushMu.Unlock()
 		buf.ReleaseMulti(mb)
 		return nil
 	}
 	target := g.target
+	epoch := g.targetEpoch.Load()
+	hasHandler := g.onCarrierError != nil
 	g.mu.Unlock()
-	return target.WriteMultiBuffer(mb)
+	err := target.WriteMultiBuffer(mb)
+	g.flushMu.Unlock()
+	if err != nil && hasHandler {
+		g.requestSuspendForEpoch(epoch)
+		return nil
+	}
+	return err
 }
 
 func (g *carrierGate) recordPendingAckLocked(rx, h uint64) {
@@ -1057,10 +1097,12 @@ func (g *carrierGate) writeAck(rx, h uint64) {
 
 func (g *carrierGate) drainAckEmit() {
 	for {
+		g.flushMu.Lock()
 		g.mu.Lock()
 		if g.isDoneLocked() || !g.ackEmitPending {
 			g.ackEmitRunning = false
 			g.mu.Unlock()
+			g.flushMu.Unlock()
 			return
 		}
 		if g.suspended {
@@ -1068,6 +1110,7 @@ func (g *carrierGate) drainAckEmit() {
 			g.ackEmitPending = false
 			g.ackEmitRunning = false
 			g.mu.Unlock()
+			g.flushMu.Unlock()
 			return
 		}
 		rx, h := g.ackEmitRx, g.ackEmitHash
@@ -1083,6 +1126,7 @@ func (g *carrierGate) drainAckEmit() {
 			}
 			g.mu.Unlock()
 		}
+		g.flushMu.Unlock()
 	}
 }
 
@@ -1155,7 +1199,7 @@ func (g *carrierGate) flushSinceEpoch(peerRx, expectedEpoch uint64) error {
 		if g.targetEpoch.Load() != epoch {
 			return errStaleEpoch
 		}
-		if err := target.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(raw)}); err != nil {
+		if err := target.WriteMultiBuffer(rawToMultiBuffer(raw)); err != nil {
 			return err
 		}
 		traceWriteCount(epoch, fseqs[i])
@@ -1547,6 +1591,7 @@ func newResumableClientWorker(
 	policy ResumePolicy,
 	tag string,
 	open func(context.Context) (context.Context, *buf.Link, error),
+	pool *Pool,
 ) *ClientWorker {
 	token, err := NewToken()
 	if err != nil {
@@ -1560,6 +1605,7 @@ func newResumableClientWorker(
 		strategy:  strategy,
 		resume:    policy,
 		tag:       tag,
+		pool:      pool,
 		open:      open,
 		token:     token,
 		createdAt: time.Now(),
@@ -1572,9 +1618,10 @@ func newResumableClientWorker(
 	g := newCarrierGate(stream.Writer, c.ctx.Done(), policy)
 	g.dir = "up"
 	g.SetLabel(tokenString(token))
-	g.setOnCarrierError(func() {
-		w.enterSuspend()
-		w.startSupervisor()
+	g.setOnCarrierError(func(expectedEpoch uint64) {
+		if w.enterSuspendForEpoch(expectedEpoch) {
+			w.startSupervisor()
+		}
 	})
 	c.gate.Store(g)
 	w.targetEpoch.Store(g.targetEpoch.Load())
@@ -1600,8 +1647,40 @@ func (m *ClientWorker) IsSuspended() bool {
 	return g != nil && g.isSuspended()
 }
 
+const youngSessionThreshold = 2 * time.Second
+
+func (m *ClientWorker) fastFailYoungSessions() int {
+	now := time.Now()
+	var young []*Session
+	m.Lock()
+	for _, s := range m.sessions {
+		if s.phase == outputOpen && !s.createdAt.IsZero() && now.Sub(s.createdAt) < youngSessionThreshold {
+			young = append(young, s)
+		}
+	}
+	m.Unlock()
+	for _, s := range young {
+		s.close(true)
+	}
+	return len(young)
+}
+
 func (m *ClientWorker) enterSuspend() {
+	m.enterSuspendGuarded(0, false)
+}
+
+func (m *ClientWorker) enterSuspendForEpoch(expectedEpoch uint64) bool {
+	return m.enterSuspendGuarded(expectedEpoch, true)
+}
+
+func (m *ClientWorker) enterSuspendGuarded(expectedEpoch uint64, checkEpoch bool) bool {
 	m.suspMu.Lock()
+	if checkEpoch {
+		if g := m.gate.Load(); g != nil && g.targetEpoch.Load() != expectedEpoch {
+			m.suspMu.Unlock()
+			return false
+		}
+	}
 	firstEntry := m.suspendEnd.IsZero()
 	if firstEntry {
 		timeout := m.resume.SuspendTimeout
@@ -1610,18 +1689,29 @@ func (m *ClientWorker) enterSuspend() {
 		}
 		m.suspendEnd = time.Now().Add(timeout)
 	}
-	m.suspMu.Unlock()
-
 	m.rx.seal()
 	changed := true
 	if g := m.gate.Load(); g != nil {
 		changed = g.setSuspended(true)
 	}
-	if firstEntry || changed {
-		errors.LogInfo(context.Background(), "multiplex resume: suspend worker token ", tokenString(m.token), " sessions ", m.ActiveConnections())
-	}
 	m.cancelPhys()
 	m.interruptPhys()
+	m.suspMu.Unlock()
+
+	if firstEntry {
+		if dropped := m.fastFailYoungSessions(); dropped > 0 {
+			errors.LogInfo(context.Background(), "multiplex resume: fast-failed ", dropped, " young sessions on token ", tokenString(m.token))
+		}
+	}
+	active := m.ActiveConnections()
+	if firstEntry || changed {
+		errors.LogInfo(context.Background(), "multiplex resume: suspend worker token ", tokenString(m.token), " sessions ", active)
+	}
+	if active == 0 {
+		m.cancel(io.ErrClosedPipe)
+		return false
+	}
+	return true
 }
 
 func (m *ClientWorker) suspendDeadline() time.Time {
@@ -1674,13 +1764,15 @@ func (m *ClientWorker) startSupervisor() {
 				m.cancel(io.ErrClosedPipe)
 				return
 			}
-			dl := min(delays[di%len(delays)], rem)
-			t := time.NewTimer(dl)
-			select {
-			case <-m.ctx.Done():
-				t.Stop()
-				return
-			case <-t.C:
+			if di > 0 || m.pool == nil || !m.pool.hasStandby() {
+				dl := min(delays[di%len(delays)], rem)
+				t := time.NewTimer(dl)
+				select {
+				case <-m.ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
 			}
 			if m.Closed() || !m.IsSuspended() {
 				return
@@ -1713,18 +1805,31 @@ func (m *ClientWorker) redialAttempt() {
 	}
 	wait := min(8*time.Second, rem)
 
-	attemptCtx, attemptCancel := context.WithCancel(m.ctx)
-	dialTimer := time.AfterFunc(wait, attemptCancel)
-	physCtx, physLink, err := m.open(attemptCtx)
-	if !dialTimer.Stop() && err == nil {
-		err = context.DeadlineExceeded
+	var (
+		physCtx       context.Context
+		attemptCancel context.CancelFunc
+		physLink      *buf.Link
+		err           error
+		usedStandby   bool
+	)
+	if m.pool != nil {
+		if sbCtx, sbCancel, sbLink, ok := m.pool.takeStandby(); ok {
+			stopWatch := context.AfterFunc(m.ctx, func() {
+				closeLink(sbCancel, sbLink)
+			})
+			physCtx, physLink, usedStandby = sbCtx, sbLink, true
+			attemptCancel = func() {
+				stopWatch()
+				sbCancel()
+			}
+			m.pool.ensureStandby()
+		}
+	}
+	if !usedStandby {
+		physCtx, attemptCancel, physLink, err = dialWithTimeout(m.ctx, wait, m.open)
 	}
 	abortAttempt := func() {
-		attemptCancel()
-		if physLink != nil {
-			common.Interrupt(physLink.Reader)
-			common.Interrupt(physLink.Writer)
-		}
+		closeLink(attemptCancel, physLink)
 	}
 	if err != nil || m.Closed() || !m.IsSuspended() {
 		abortAttempt()
@@ -1739,14 +1844,41 @@ func (m *ClientWorker) redialAttempt() {
 
 	if err := sendResume(physLink.Writer, m.token, myEpoch, snapRx, snapTip); err != nil {
 		abortAttempt()
-		return
+		if !usedStandby || m.Closed() || !m.IsSuspended() {
+			return
+		}
+		rem = time.Until(m.suspendDeadline())
+		if rem <= 0 {
+			return
+		}
+		physCtx, attemptCancel, physLink, err = dialWithTimeout(m.ctx, min(8*time.Second, rem), m.open)
+		if err != nil || m.Closed() || !m.IsSuspended() {
+			abortAttempt()
+			return
+		}
+		if err := sendResume(physLink.Writer, m.token, myEpoch, snapRx, snapTip); err != nil {
+			abortAttempt()
+			return
+		}
 	}
 
+	m.suspMu.Lock()
 	if g := m.gate.Load(); g != nil {
-		m.targetEpoch.Store(g.swapTarget(physLink.Writer))
+		ep, ok := g.swapTargetIfSuspended(physLink.Writer)
+		if !ok {
+			m.suspMu.Unlock()
+			abortAttempt()
+			return
+		}
+		m.targetEpoch.Store(ep)
 	}
 	gen := m.rx.newGeneration()
 	m.replacePhys(*physLink, attemptCancel)
+	m.suspMu.Unlock()
+	if m.Closed() {
+		abortAttempt()
+		return
+	}
 
 	runDone := make(chan struct{})
 	go m.carrier.runPhys(physCtx, gen, physLink.Reader, nil, runDone)
@@ -1761,7 +1893,7 @@ func (m *ClientWorker) redialAttempt() {
 	select {
 	case <-runDone:
 	case <-m.ctx.Done():
-		attemptCancel()
+		abortAttempt()
 	case <-m.negReply:
 		abortAttempt()
 	case <-m.reboundCh:
@@ -1918,6 +2050,11 @@ func (w *ServerWorker) adoptEntry(ctx context.Context, rp ResumePayload, entry *
 
 	var adopted []*Session
 	w.Lock()
+	if w.Closed() {
+		w.Unlock()
+		closeParkedSessions(entry)
+		return io.ErrClosedPipe
+	}
 	for _, s := range reparented {
 		if s.phase == outputDone && !s.hasPendingEnd() {
 			continue
@@ -1961,6 +2098,9 @@ func (w *ServerWorker) adoptEntry(ctx context.Context, rp ResumePayload, entry *
 			entry.gate.swapDone(entry.done.wait())
 		}
 	}
+	if w.resumeHasToken && w.resumeToken != rp.Token {
+		liveRegRemove(w.resumeToken, w)
+	}
 	w.resumeToken = rp.Token
 	w.resumeEpoch = rp.Epoch
 	w.resumeHasToken = true
@@ -1981,7 +2121,10 @@ func (w *ServerWorker) adoptEntry(ctx context.Context, rp ResumePayload, entry *
 	if g := w.gate.Load(); g != nil {
 		g.SetLabel(tokenString(rp.Token))
 		g.touchAckTime()
-		g.setOnCarrierError(func() {
+		g.setOnCarrierError(func(expectedEpoch uint64) {
+			if g.targetEpoch.Load() != expectedEpoch {
+				return
+			}
 			if !w.parkForResume(context.Background()) {
 				w.cancel(io.ErrClosedPipe)
 			}
@@ -2055,6 +2198,9 @@ func (w *ServerWorker) handleStatusResume(ctx context.Context, meta *FrameMetada
 	}
 
 	w.rsMu.Lock()
+	if w.resumeHasToken && w.resumeToken != rp.Token {
+		liveRegRemove(w.resumeToken, w)
+	}
 	w.resumeToken = rp.Token
 	w.resumeEpoch = rp.Epoch
 	w.resumeHasToken = true
@@ -2067,7 +2213,10 @@ func (w *ServerWorker) handleStatusResume(ctx context.Context, meta *FrameMetada
 			w.resumeDone = newTokenDone()
 		}
 		g.swapDone(w.resumeDone.wait())
-		g.setOnCarrierError(func() {
+		g.setOnCarrierError(func(expectedEpoch uint64) {
+			if g.targetEpoch.Load() != expectedEpoch {
+				return
+			}
 			if !w.parkForResume(context.Background()) {
 				w.cancel(io.ErrClosedPipe)
 			}

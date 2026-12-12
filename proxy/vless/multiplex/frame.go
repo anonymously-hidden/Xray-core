@@ -77,6 +77,8 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 			common.Must(b.WriteByte(byte(TargetNetworkTCP)))
 		case net.Network_UDP:
 			common.Must(b.WriteByte(byte(TargetNetworkUDP)))
+		default:
+			return errors.New("unknown network: ", f.Target.Network)
 		}
 		if err := addrParser.WriteAddressPort(b, f.Target.Address, f.Target.Port); err != nil {
 			return err
@@ -102,7 +104,9 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 		binary.BigEndian.PutUint64(b.Extend(8), f.Seq)
 	} else if b.UDP != nil {
 		b.WriteByte(byte(TargetNetworkUDP))
-		addrParser.WriteAddressPort(b, b.UDP.Address, b.UDP.Port)
+		if err := addrParser.WriteAddressPort(b, b.UDP.Address, b.UDP.Port); err != nil {
+			return err
+		}
 	}
 
 	len1 := b.Len()

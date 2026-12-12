@@ -388,7 +388,7 @@ func (l *xtcpLane) getOrOpen(ctx context.Context, xc *xtcpClient) (*ClientWorker
 	if err == nil {
 		useV2 = xc.resume.Enabled && !isV2Banned(xc.tag)
 		if useV2 {
-			worker = newResumableClientWorker(xc.ctx, physicalCtx, cancel, *physicalLink, ClientStrategy{}, xc.resume, xc.tag, xc.open)
+			worker = newResumableClientWorker(xc.ctx, physicalCtx, cancel, *physicalLink, ClientStrategy{}, xc.resume, xc.tag, xc.open, nil)
 		} else {
 			worker = NewClientWorker(physicalCtx, *physicalLink, ClientStrategy{})
 		}
@@ -756,7 +756,10 @@ func (m *xtcpManager) sweep() {
 	for id, f := range m.Map {
 		f.mu.Lock()
 		idle := now.Sub(f.lastActive) > xtcpServerIdleTimeout
-		dead := f.closed || (idle && (!f.started || (f.lanes[xtcpLaneFast] == nil && f.lanes[xtcpLaneBulk] == nil)))
+		laneDead := func(c *carrier) bool {
+			return c == nil || (c.Closed() && (c.serverWorker == nil || !c.serverWorker.parkOnce.Load()))
+		}
+		dead := f.closed || (idle && (!f.started || (laneDead(f.lanes[xtcpLaneFast]) && laneDead(f.lanes[xtcpLaneBulk]))))
 		f.mu.Unlock()
 		if dead {
 			delete(m.Map, id)
@@ -1036,6 +1039,13 @@ func (w *ServerWorker) handleServerXTCPFrame(ctx context.Context, meta *FrameMet
 	if f.closed || f.upEOF {
 		f.mu.Unlock()
 		buf.ReleaseMulti(mb)
+		return nil
+	}
+	if w.carrier.Closed() {
+		f.mu.Unlock()
+		buf.ReleaseMulti(mb)
+		XTCPManager.remove(f.id, f)
+		f.abort()
 		return nil
 	}
 	f.lastActive = time.Now()
