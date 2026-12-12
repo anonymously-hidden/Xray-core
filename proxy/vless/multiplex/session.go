@@ -147,7 +147,7 @@ func (s *Session) Close() error {
 	s.close(false)
 	return nil
 }
-func (s *Session) Interrupt() { s.close(true) }
+func (s *Session) Interrupt()                  { s.close(true) }
 func (s *Session) WaitClosed() <-chan struct{} { return s.done }
 
 func (s *Session) CloseWithError(err error) { s.close(err != nil) }
@@ -161,17 +161,9 @@ func (s *Session) seal(failed, local bool) {
 		x.access.Lock()
 		defer x.access.Unlock()
 	}
-	var parkedEnd buf.Writer
-	for {
-		c := s.getParent()
-		c.Lock()
-		if s.getParent() == c {
-			parkedEnd = s.closeLockedWithParkedEnd(x, failed, local)
-			c.Unlock()
-			break
-		}
-		c.Unlock()
-	}
+	c := s.lockParent()
+	parkedEnd := s.closeLockedWithParkedEnd(x, failed, local)
+	c.Unlock()
 	if parkedEnd != nil {
 		go func() {
 			_ = parkedEnd.WriteMultiBuffer(endFrame(s.ID, failed))
@@ -267,6 +259,17 @@ func (s *Session) getParent() *carrier {
 	return c
 }
 
+func (s *Session) lockParent() *carrier {
+	for {
+		c := s.getParent()
+		c.Lock()
+		if s.getParent() == c {
+			return c
+		}
+		c.Unlock()
+	}
+}
+
 func (s *Session) setDetachCancel(cancel context.CancelFunc) {
 	s.access.Lock()
 	if s.closed {
@@ -284,10 +287,6 @@ func (s *Session) setResumeWriter(w buf.Writer) {
 	s.access.Lock()
 	s.resumeWriter = w
 	s.access.Unlock()
-}
-
-func (s *Session) resumeWriterLocked() buf.Writer {
-	return s.resumeWriter
 }
 
 func (s *Session) getResumeWriter() buf.Writer {

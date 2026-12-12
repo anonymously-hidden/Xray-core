@@ -4,8 +4,8 @@ package multiplex
 
 import (
 	"context"
+	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -102,18 +102,12 @@ func traceDumpAdopt(path string, snapRx, peerRx uint64) {
 	traceMu.Lock()
 	defer traceMu.Unlock()
 	var sb strings.Builder
-	sb.WriteString("=== adopt snapRx ")
-	sb.WriteString(strconv.FormatUint(snapRx, 10))
-	sb.WriteString(" peerRx ")
-	sb.WriteString(strconv.FormatUint(peerRx, 10))
-	sb.WriteString("\n")
+	fmt.Fprintf(&sb, "=== adopt snapRx %d peerRx %d\n", snapRx, peerRx)
 	for _, t := range traceRecvRing {
-		sb.WriteString("R ")
-		writeTuple(&sb, t)
+		fmt.Fprintf(&sb, "R %d %d %d %d %d %s\n", t.seq, t.sid, t.off, t.ln, t.crc, t.dir)
 	}
 	for _, t := range traceSendRing {
-		sb.WriteString("S ")
-		writeTuple(&sb, t)
+		fmt.Fprintf(&sb, "S %d %d %d %d %d %s\n", t.seq, t.sid, t.off, t.ln, t.crc, t.dir)
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -121,21 +115,6 @@ func traceDumpAdopt(path string, snapRx, peerRx uint64) {
 	}
 	defer f.Close()
 	f.WriteString(sb.String())
-}
-
-func writeTuple(sb *strings.Builder, t fpTuple) {
-	sb.WriteString(strconv.FormatUint(t.seq, 10))
-	sb.WriteByte(' ')
-	sb.WriteString(strconv.Itoa(int(t.sid)))
-	sb.WriteByte(' ')
-	sb.WriteString(strconv.FormatUint(t.off, 10))
-	sb.WriteByte(' ')
-	sb.WriteString(strconv.Itoa(t.ln))
-	sb.WriteByte(' ')
-	sb.WriteString(strconv.FormatUint(uint64(t.crc), 10))
-	sb.WriteByte(' ')
-	sb.WriteString(t.dir)
-	sb.WriteByte('\n')
 }
 
 func traceWriteCount(epoch, seq uint64) {

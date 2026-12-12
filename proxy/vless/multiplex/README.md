@@ -53,7 +53,7 @@ XTCP reuses `FrameMetadata.GlobalID` (`[8]byte`, same position as XUDP) plus a p
 Non-XTCP v1 TCP, XUDP, Reverse, and Resume frames are completely unchanged on the wire.
 
 ### Combining `xtcp` + `muxResume`
-Both features compose cleanly: when enabled together on the same outbound tag, each XTCP lane (`fast` and `bulk`) runs its own independent resumable carrier. If one lane drops, it suspends and rebinds its flows (`XTCPManager.rebindCarrier`) while the other lane continues operating.
+Both features compose cleanly: when enabled together on the same outbound tag, each XTCP lane (`fast` and `bulk`) runs its own independent resumable carrier. If one lane drops, it suspends and rebinds its flows (`xtcpManager.rebindCarrier`) while the other lane continues operating.
 
 ---
 
@@ -102,11 +102,8 @@ Both `muxResume` and `xtcp` are configured on the VLESS outbound (requiring a no
 |---|---|
 | `frame.go`, `reader.go`, `writer.go` | Wire metadata codec (`OptionSeq`/`OptionBulk`), full-payload reader, per-frame & batched writers |
 | `client.go`, `server.go`, `carrier.go`, `session.go`, `connection.go`, `xudp.go` | Core VLESS multiplex pools, carriers, sessions, and XUDP |
-| `resume.go` | `ResumePolicy` registry, wire codecs (`ResumePayload`/`AckPayload`), `rxState`, `v2Ban`, rolling hash |
-| `resume_stream.go` | `carrierGate` bounded retain/replay ring buffer and async ACK emitter |
-| `resume_handover.go` | Server-side parked-session handover registry and live worker tracking |
-| `resume_lifecycle.go`, `resume_server.go` | Client suspend/redial supervisor and server park/adopt lifecycle |
-| `xtcp.go` | `XTCPPolicy` registry, symmetric lane classifier, `xtcpReorder`, dual-lane client, and server `XTCPManager` |
+| `resume.go` | Policy, wire codecs, `carrierGate`, handover registry, client/server resume lifecycle |
+| `xtcp.go` | `XTCPPolicy` registry, symmetric lane classifier, `xtcpReorder`, dual-lane client, and server `xtcpManager` |
 | `trace_muxtrace.go`, `trace_notrace.go` | Optional `-tags muxtrace` diagnostic tracing (zero overhead in default builds) |
 
 ---

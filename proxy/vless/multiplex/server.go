@@ -17,7 +17,6 @@ type ServerWorker struct {
 	*carrier
 	dispatch func(context.Context, net.Destination, *buf.Link) error
 
-	// Resume v2 state (zero-overhead when client is v1).
 	localUser      string
 	rsMu           sync.Mutex
 	resumeToken    [16]byte
@@ -42,9 +41,6 @@ func NewServerWorker(ctx context.Context, dispatch func(context.Context, net.Des
 	return w
 }
 
-// boundIdentity extracts the authenticated VLESS user identity for this
-// worker: email when set, else the account proto string. Empty only for
-// anonymous inbounds.
 func boundIdentity(ctx context.Context) string {
 	ib := session.InboundFromContext(ctx)
 	if ib == nil || ib.User == nil {

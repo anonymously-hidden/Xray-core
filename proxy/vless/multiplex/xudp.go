@@ -146,20 +146,13 @@ func (x *inboundFlow) finish(abort bool) {
 		x.responseErr = io.EOF
 	}
 	if s := x.binding; s != nil {
-		for {
-			c := s.getParent()
-			c.Lock()
-			if s.getParent() == c {
-				if abort && s.phase == outputOpen {
-					s.closeLocked(x, true, true)
-				} else {
-					c.scheduleLocked(s)
-				}
-				c.Unlock()
-				break
-			}
-			c.Unlock()
+		c := s.lockParent()
+		if abort && s.phase == outputOpen {
+			s.closeLocked(x, true, true)
+		} else {
+			c.scheduleLocked(s)
 		}
+		c.Unlock()
 	}
 	x.responseWake.Broadcast()
 	x.access.Unlock()
@@ -198,16 +191,9 @@ func (w *flowOutput) WriteMultiBuffer(data buf.MultiBuffer) error {
 		x.response, _ = buf.MergeMulti(x.response, data)
 	}
 	if s := x.binding; s != nil {
-		for {
-			c := s.getParent()
-			c.Lock()
-			if s.getParent() == c {
-				c.scheduleLocked(s)
-				c.Unlock()
-				break
-			}
-			c.Unlock()
-		}
+		c := s.lockParent()
+		c.scheduleLocked(s)
+		c.Unlock()
 	}
 	return nil
 }
@@ -284,24 +270,17 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		}
 		x.access.Lock()
 		if previous := x.binding; previous != nil {
-			for {
-				c := previous.getParent()
-				c.Lock()
-				if previous.getParent() == c {
-					if previous.phase == outputStarting {
-						c.Unlock()
-						x.access.Unlock()
-						XUDPManager.Unlock()
-						buf.ReleaseMulti(data)
-						errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
-						return nil
-					}
-					previous.closeLocked(x, true, true)
-					c.Unlock()
-					break
-				}
+			c := previous.lockParent()
+			if previous.phase == outputStarting {
 				c.Unlock()
+				x.access.Unlock()
+				XUDPManager.Unlock()
+				buf.ReleaseMulti(data)
+				errors.LogWarningInner(ctx, errors.New("conflict"), "XUDP hit ", meta.GlobalID)
+				return nil
 			}
+			previous.closeLocked(x, true, true)
+			c.Unlock()
 		}
 		w.Lock()
 		if w.Closed() || w.sessions[meta.SessionID] != nil {

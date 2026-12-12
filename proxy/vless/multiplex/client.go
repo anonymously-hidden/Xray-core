@@ -46,7 +46,6 @@ func NewClientWithTag(ctx context.Context, config *vless.Multiplex, network stri
 		c.xtcp = newXTCPClient(ctx, xtcpPolicy, policy, tag, open)
 	}
 	if config.XudpMaxInnerConns > 0 {
-		// Keep XUDP strictly on v1 (DisabledPolicy).
 		c.udp = pool(config.XudpMaxInnerConns, config.XudpMaxReuseTimes, DisabledPolicy(), "")
 	}
 	return c
@@ -133,7 +132,6 @@ func NewPool(ctx context.Context, strategy ClientStrategy, open func(context.Con
 	return NewPoolWithResume(ctx, strategy, DisabledPolicy(), "", open)
 }
 
-// NewPoolWithResume creates a Pool with an explicit opt-in resume policy and outbound tag.
 func NewPoolWithResume(ctx context.Context, strategy ClientStrategy, resume ResumePolicy, tag string, open func(context.Context) (context.Context, *buf.Link, error)) *Pool {
 	return &Pool{ctx: ctx, strategy: strategy, resume: resume, tag: tag, open: open}
 }
@@ -236,7 +234,6 @@ type ClientWorker struct {
 	*carrier
 	strategy ClientStrategy
 
-	// Resume v2 fields (zero-cost when resume.Enabled == false).
 	resume              ResumePolicy
 	tag                 string
 	open                func(context.Context) (context.Context, *buf.Link, error)

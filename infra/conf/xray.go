@@ -130,7 +130,7 @@ func (m *MuxResumeConfig) ToPolicy() multiplex.ResumePolicy {
 	}
 	p.Enabled = true
 	if m.SuspendTimeoutSec > 0 {
-		// Server parks a session for a fixed 10s (hsTTL in proxy/vless/multiplex/resume_handover.go):
+		// Server parks a session for a fixed 10s (hsTTL in proxy/vless/multiplex/resume.go):
 		// waiting longer on the client only retries against an expired park.
 		sec := m.SuspendTimeoutSec
 		if sec > 10 {
@@ -180,7 +180,7 @@ func (m *MuxResumeConfig) ToPolicy() multiplex.ResumePolicy {
 
 // XTCPConfig is the opt-in JSON sibling for native VLESS multiplex XTCP (no proto change).
 // Example:
-// "xtcp": {"enabled": true, "fastThreshold": 4, "burstThreshold": 8, "burstWindowMs": 200, "maxReorderBytes": 4194304}
+// "xtcp": {"enabled": true, "fastThreshold": 15360, "burstThreshold": 65536, "burstWindowMs": 200, "maxReorderBytes": 4194304}
 type XTCPConfig struct {
 	Enabled         bool `json:"enabled"`
 	FastThreshold   int  `json:"fastThreshold"`

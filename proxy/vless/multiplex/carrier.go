@@ -38,12 +38,10 @@ type carrier struct {
 	cancel     context.CancelCauseFunc
 	timer      *time.Timer
 
-	// Physical carrier tracking for v2 rebind/interrupt without racing on link.
 	physMu     sync.Mutex
 	physLink   buf.Link
 	physCancel context.CancelFunc
 
-	// Resume v2 state (zero-overhead when gate.Load() == nil).
 	gate          atomic.Pointer[carrierGate]
 	rx            rxState
 	ackMu         ackTracker
@@ -70,7 +68,7 @@ func newCarrier(parent context.Context, link buf.Link, idle time.Duration, clien
 	}
 	c.control = sync.NewCond(&c.RWMutex)
 	c.ready = make(map[uint16]*Session)
-	context.AfterFunc(c.ctx, c.interruptPhysReader)
+	context.AfterFunc(c.ctx, func() { c.interruptPhysRW(true, false) })
 	c.Lock()
 	checkSize, checkCount := c.active, c.count
 	c.timer = time.AfterFunc(idle, func() {
@@ -122,26 +120,25 @@ func (c *carrier) cancelPhys() {
 	}
 }
 
-func (c *carrier) interruptPhys() {
+func (c *carrier) interruptPhys() { c.interruptPhysRW(true, true) }
+
+func (c *carrier) interruptPhysRW(reader, writer bool) {
 	c.physMu.Lock()
 	link := c.physLink
 	c.physMu.Unlock()
-	common.Interrupt(link.Reader)
-	common.Interrupt(link.Writer)
+	if reader {
+		common.Interrupt(link.Reader)
+	}
+	if writer {
+		common.Interrupt(link.Writer)
+	}
 }
 
-func (c *carrier) interruptPhysReader() {
-	c.physMu.Lock()
-	r := c.physLink.Reader
-	c.physMu.Unlock()
-	common.Interrupt(r)
-}
-
-func (c *carrier) interruptPhysWriter() {
-	c.physMu.Lock()
-	w := c.physLink.Writer
-	c.physMu.Unlock()
-	common.Interrupt(w)
+func (c *carrier) rxDir() string {
+	if c.client {
+		return "down"
+	}
+	return "up"
 }
 
 func (c *carrier) isGateSuspended() bool {
@@ -151,7 +148,15 @@ func (c *carrier) isGateSuspended() bool {
 	return false
 }
 
-// maybeSendAck emits Ack{rxCount, tip} throttled via the gate once v2 is active.
+func (c *carrier) flushAckLocked(g *carrierGate, count, tip uint64, now time.Time) {
+	c.ackMu.lastSent = count
+	c.ackMu.lastTime = now
+	c.ackMu.mu.Unlock()
+	if g != nil {
+		g.writeAck(count, tip)
+	}
+}
+
 func (c *carrier) maybeSendAck() {
 	g := c.gate.Load()
 	if g == nil {
@@ -167,10 +172,7 @@ func (c *carrier) maybeSendAck() {
 	count, tip := c.rx.tipSnapshot()
 	advanced := count != c.ackMu.lastSent
 	if advanced && (count-c.ackMu.lastSent >= 8 || now.Sub(c.ackMu.lastTime) >= interval) {
-		c.ackMu.lastSent = count
-		c.ackMu.lastTime = now
-		c.ackMu.mu.Unlock()
-		g.writeAck(count, tip)
+		c.flushAckLocked(g, count, tip, now)
 		return
 	}
 	if advanced && !c.ackMu.pending {
@@ -197,12 +199,7 @@ func (c *carrier) sendTrailingAck() {
 		c.ackMu.mu.Unlock()
 		return
 	}
-	c.ackMu.lastSent = count
-	c.ackMu.lastTime = time.Now()
-	c.ackMu.mu.Unlock()
-	if g := c.gate.Load(); g != nil {
-		g.writeAck(count, tip)
-	}
+	c.flushAckLocked(c.gate.Load(), count, tip, time.Now())
 }
 
 func (c *carrier) admitLocked(s *Session) bool {
@@ -372,7 +369,7 @@ func (c *carrier) shutdown() {
 		XTCPManager.detachCarrier(c)
 	}
 	c.cancelPhys()
-	c.interruptPhysWriter()
+	c.interruptPhysRW(false, true)
 }
 
 func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata, reader *buf.BufferedReader, accept func(context.Context, uint64, *FrameMetadata, *buf.BufferedReader) error) error {
@@ -396,11 +393,7 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 				return nil
 			}
 			if counted {
-				dir := "up"
-				if c.client {
-					dir = "down"
-				}
-				traceAdmit(nil, n, meta.SessionID, mb, dir)
+				traceAdmit(nil, n, meta.SessionID, mb, c.rxDir())
 				c.maybeSendAck()
 			}
 		}
@@ -419,24 +412,18 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 	}
 	switch meta.SessionStatus {
 	case SessionStatusResume:
-		if c.client {
-			if c.clientWorker != nil {
-				return c.clientWorker.handleClientResumeReply(meta, reader)
-			}
-			return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
+		if c.client && c.clientWorker != nil {
+			return c.clientWorker.handleClientResumeReply(meta, reader)
 		}
-		if c.serverWorker != nil {
+		if !c.client && c.serverWorker != nil {
 			return c.serverWorker.handleStatusResume(ctx, meta, reader)
 		}
 		return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
 	case SessionStatusAck:
-		if c.client {
-			if c.clientWorker != nil {
-				return c.clientWorker.handleStatusAck(meta, reader)
-			}
-			return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
+		if c.client && c.clientWorker != nil {
+			return c.clientWorker.handleStatusAck(meta, reader)
 		}
-		if c.serverWorker != nil {
+		if !c.client && c.serverWorker != nil {
 			return c.serverWorker.handleStatusAck(meta, reader)
 		}
 		return nonParkable(errors.New("unknown status: ", meta.SessionStatus))
@@ -480,11 +467,7 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 				buf.ReleaseMulti(mb)
 				return nil
 			}
-			dir := "up"
-			if c.client {
-				dir = "down"
-			}
-			traceAdmit(target, n, meta.SessionID, mb, dir)
+			traceAdmit(target, n, meta.SessionID, mb, c.rxDir())
 			if !found && !c.client {
 				c.unknownEnd(meta.SessionID)
 			}
@@ -514,11 +497,7 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 				buf.ReleaseMulti(mb)
 				return nil
 			}
-			dir := "up"
-			if c.client {
-				dir = "down"
-			}
-			traceAdmit(nil, n, meta.SessionID, mb, dir)
+			traceAdmit(nil, n, meta.SessionID, mb, c.rxDir())
 			buf.ReleaseMulti(mb)
 			c.RLock()
 			s := c.sessions[meta.SessionID]
@@ -567,7 +546,6 @@ func (c *carrier) runPhys(physCtx context.Context, gen uint64, physReader buf.Re
 		c.runClientV2(physCtx, gen, physReader)
 		return
 	}
-	// v1 zero-overhead path.
 	var err error
 	defer func() { c.cancel(err) }()
 	reader := &buf.BufferedReader{Reader: physReader}
@@ -676,7 +654,6 @@ func (c *carrier) runServer(physCtx context.Context, gen uint64, physReader buf.
 	reader := &buf.BufferedReader{Reader: physReader}
 	defer func() { buf.ReleaseMulti(reader.Buffer) }()
 
-	// First-frame sniff: Resume marks a v2 carrier; anything else dispatches normally.
 	var first FrameMetadata
 	err = first.Unmarshal(reader, session.IsReverseMuxFromContext(physCtx))
 	if errors.Cause(err) == io.EOF {

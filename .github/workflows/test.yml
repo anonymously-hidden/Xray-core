@@ -56,7 +56,7 @@ jobs:
       - name: Check muxtrace Build Tag
         run: go vet -tags muxtrace ./proxy/vless/multiplex/
       - name: Test muxtrace Build Tag
-        run: go test -tags muxtrace ./proxy/vless/multiplex/ -run 'TestRxState|TestClientReadLoop|TestResumeE2EMidPayload|TestResumeE2EStaleReaderGen' -count=1
+        run: go test -tags muxtrace ./proxy/vless/multiplex/ -count=1
 
   test:
     needs: check-assets

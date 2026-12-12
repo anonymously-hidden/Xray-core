@@ -30,10 +30,10 @@ var errXTCPReorderOverflow = errors.New("XTCP reorder buffer overflow")
 // XTCPPolicy configures dual-lane multipath TCP striping for a multiplex outbound.
 type XTCPPolicy struct {
 	Enabled         bool
-	FastThreshold   int           // default 15 << 10 (fits inside XDrive 16 KiB slotInlineLimit)
-	BurstThreshold  int           // default 64 << 10
-	BurstWindow     time.Duration // default 200 * time.Millisecond
-	MaxReorderBytes int64         // default 4 << 20
+	FastThreshold   int
+	BurstThreshold  int
+	BurstWindow     time.Duration
+	MaxReorderBytes int64
 }
 
 func DefaultXTCPPolicy() XTCPPolicy {
@@ -46,20 +46,20 @@ func DefaultXTCPPolicy() XTCPPolicy {
 	}
 }
 
+func posOr[T cmp.Ordered](v, def T) T {
+	var zero T
+	if v <= zero {
+		return def
+	}
+	return v
+}
+
 func normalizeXTCPPolicy(p XTCPPolicy) XTCPPolicy {
 	def := DefaultXTCPPolicy()
-	if p.FastThreshold <= 0 {
-		p.FastThreshold = def.FastThreshold
-	}
-	if p.BurstThreshold <= 0 {
-		p.BurstThreshold = def.BurstThreshold
-	}
-	if p.BurstWindow <= 0 {
-		p.BurstWindow = def.BurstWindow
-	}
-	if p.MaxReorderBytes <= 0 {
-		p.MaxReorderBytes = def.MaxReorderBytes
-	}
+	p.FastThreshold = posOr(p.FastThreshold, def.FastThreshold)
+	p.BurstThreshold = posOr(p.BurstThreshold, def.BurstThreshold)
+	p.BurstWindow = posOr(p.BurstWindow, def.BurstWindow)
+	p.MaxReorderBytes = posOr(p.MaxReorderBytes, def.MaxReorderBytes)
 	return p
 }
 
@@ -94,6 +94,13 @@ func LookupXTCPPolicy(tag string) XTCPPolicy {
 	p := xtcpPolicies[tag]
 	xtcpPoliciesMu.RUnlock()
 	return p
+}
+
+func xtcpLaneIdx(isBulk bool) int {
+	if isBulk {
+		return xtcpLaneBulk
+	}
+	return xtcpLaneFast
 }
 
 type xtcpLaneClassifier struct {
@@ -133,13 +140,18 @@ type xtcpReorder struct {
 }
 
 func newXTCPReorder(maxBytes int64) *xtcpReorder {
-	if maxBytes <= 0 {
-		maxBytes = DefaultXTCPPolicy().MaxReorderBytes
-	}
 	return &xtcpReorder{
 		pending:          make(map[uint64]buf.MultiBuffer),
-		maxBufferedBytes: maxBytes,
+		maxBufferedBytes: posOr(maxBytes, DefaultXTCPPolicy().MaxReorderBytes),
 	}
+}
+
+func appendNonEmpty(dst []buf.MultiBuffer, mb buf.MultiBuffer) []buf.MultiBuffer {
+	if !mb.IsEmpty() {
+		return append(dst, mb)
+	}
+	buf.ReleaseMulti(mb)
+	return dst
 }
 
 func (r *xtcpReorder) Push(seq uint64, mb buf.MultiBuffer, isEnd bool) (ready []buf.MultiBuffer, eof bool, err error) {
@@ -160,11 +172,7 @@ func (r *xtcpReorder) Push(seq uint64, mb buf.MultiBuffer, isEnd bool) (ready []
 		return nil, false, nil
 	}
 	if seq == r.nextSeq {
-		if !mb.IsEmpty() {
-			ready = append(ready, mb)
-		} else {
-			buf.ReleaseMulti(mb)
-		}
+		ready = appendNonEmpty(ready, mb)
 		r.nextSeq++
 		if isEnd || (r.hasEnd && seq == r.endSeq) {
 			eof = true
@@ -174,11 +182,7 @@ func (r *xtcpReorder) Push(seq uint64, mb buf.MultiBuffer, isEnd bool) (ready []
 				if ok {
 					delete(r.pending, r.nextSeq)
 					r.bufferedBytes -= int64(p.Len()) + xtcpPendingEntryOverhead
-					if !p.IsEmpty() {
-						ready = append(ready, p)
-					} else {
-						buf.ReleaseMulti(p)
-					}
+					ready = appendNonEmpty(ready, p)
 				}
 				if r.hasEnd && r.nextSeq == r.endSeq {
 					r.nextSeq++
@@ -218,10 +222,10 @@ func (r *xtcpReorder) Push(seq uint64, mb buf.MultiBuffer, isEnd bool) (ready []
 
 func (r *xtcpReorder) Close() {
 	r.closed = true
-	for k, mb := range r.pending {
+	for _, mb := range r.pending {
 		buf.ReleaseMulti(mb)
-		delete(r.pending, k)
 	}
+	clear(r.pending)
 	r.bufferedBytes = 0
 }
 
@@ -230,6 +234,18 @@ func releaseMultiSlice(s []buf.MultiBuffer) {
 		buf.ReleaseMulti(mb)
 		s[i] = nil
 	}
+}
+
+func popMultiBuffer(q *[]buf.MultiBuffer) buf.MultiBuffer {
+	s := *q
+	mb := s[0]
+	s[0] = nil
+	s = s[1:]
+	if len(s) == 0 {
+		s = nil
+	}
+	*q = s
+	return mb
 }
 
 func splitXTCPChunks(mb buf.MultiBuffer, maxChunk int32) []buf.MultiBuffer {
@@ -252,9 +268,22 @@ func splitXTCPChunks(mb buf.MultiBuffer, maxChunk int32) []buf.MultiBuffer {
 	return chunks
 }
 
+func xtcpKeepMeta(id [8]byte, seq uint64, bulk bool) FrameMetadata {
+	opt := OptionSeq | OptionData
+	if bulk {
+		opt.Set(OptionBulk)
+	}
+	return FrameMetadata{SessionStatus: SessionStatusKeep, Option: opt, GlobalID: id, Seq: seq}
+}
+
+func xtcpEndMeta(id [8]byte, seq uint64) FrameMetadata {
+	return FrameMetadata{SessionStatus: SessionStatusEnd, Option: OptionSeq, GlobalID: id, Seq: seq}
+}
+
 func writeXTCPFrame(w buf.Writer, meta FrameMetadata, payload buf.MultiBuffer) error {
 	frame := buf.New()
-	if !payload.IsEmpty() {
+	hasData := !payload.IsEmpty()
+	if hasData {
 		meta.Option.Set(OptionData)
 	} else {
 		meta.Option.Clear(OptionData)
@@ -264,19 +293,19 @@ func writeXTCPFrame(w buf.Writer, meta FrameMetadata, payload buf.MultiBuffer) e
 		buf.ReleaseMulti(payload)
 		return err
 	}
-	if meta.Option.Has(OptionData) {
-		if _, err := serial.WriteUint16(frame, uint16(payload.Len())); err != nil {
-			frame.Release()
-			buf.ReleaseMulti(payload)
-			return err
-		}
-		mb := make(buf.MultiBuffer, 0, len(payload)+1)
-		mb = append(mb, frame)
-		mb = append(mb, payload...)
-		return w.WriteMultiBuffer(mb)
+	if !hasData {
+		buf.ReleaseMulti(payload)
+		return w.WriteMultiBuffer(buf.MultiBuffer{frame})
 	}
-	buf.ReleaseMulti(payload)
-	return w.WriteMultiBuffer(buf.MultiBuffer{frame})
+	if _, err := serial.WriteUint16(frame, uint16(payload.Len())); err != nil {
+		frame.Release()
+		buf.ReleaseMulti(payload)
+		return err
+	}
+	mb := make(buf.MultiBuffer, 0, len(payload)+1)
+	mb = append(mb, frame)
+	mb = append(mb, payload...)
+	return w.WriteMultiBuffer(mb)
 }
 
 func writeXTCPToCarrier(c *carrier, meta FrameMetadata, payload buf.MultiBuffer) error {
@@ -501,7 +530,6 @@ func (xc *xtcpClient) Dispatch(ctx context.Context, link *buf.Link) error {
 		Option:        OptionSeq,
 		Target:        target,
 		GlobalID:      s.id,
-		Seq:           0,
 	}
 	if err := writeXTCPToCarrier(fastWorker.carrier, newMeta, nil); err != nil {
 		return err
@@ -513,8 +541,7 @@ func (xc *xtcpClient) Dispatch(ctx context.Context, link *buf.Link) error {
 		s.uplinkLoop(ctx, target)
 	}()
 
-	stopCtx := context.AfterFunc(ctx, func() { s.abort(ctx.Err()) })
-	defer stopCtx()
+	defer context.AfterFunc(ctx, func() { s.abort(ctx.Err()) })()
 
 	err = s.downlinkLoop()
 	common.Interrupt(link.Reader)
@@ -564,40 +591,41 @@ func (s *xtcpClientStream) cleanup() {
 	s.boundMu.Lock()
 	for c := range s.bound {
 		c.addXTCPActive(-1)
-		delete(s.bound, c)
 	}
+	clear(s.bound)
 	s.boundMu.Unlock()
+}
+
+func (s *xtcpClientStream) abortLocked(err error) {
+	if s.rxClosed {
+		return
+	}
+	s.rxClosed = true
+	if err != nil {
+		s.rxErr = err
+	}
+	s.reorder.Close()
+	releaseMultiSlice(s.rxQueue)
+	s.rxQueue = nil
+	s.rxCond.Broadcast()
 }
 
 func (s *xtcpClientStream) abort(err error) {
 	s.rxMu.Lock()
-	if !s.rxClosed {
-		s.rxClosed = true
-		if err != nil {
-			s.rxErr = err
-		}
-		s.reorder.Close()
-		releaseMultiSlice(s.rxQueue)
-		s.rxQueue = nil
-		s.rxCond.Broadcast()
-	}
+	s.abortLocked(err)
 	s.rxMu.Unlock()
 }
 
 func (s *xtcpClientStream) pushDownlink(seq uint64, mb buf.MultiBuffer, isEnd bool) {
 	s.rxMu.Lock()
-	if s.rxClosed {
+	if s.rxClosed || s.rxEOF {
 		s.rxMu.Unlock()
 		buf.ReleaseMulti(mb)
 		return
 	}
 	ready, eof, err := s.reorder.Push(seq, mb, isEnd)
 	if err != nil {
-		s.rxClosed = true
-		s.rxErr = err
-		releaseMultiSlice(s.rxQueue)
-		s.rxQueue = nil
-		s.rxCond.Broadcast()
+		s.abortLocked(err)
 		s.rxMu.Unlock()
 		return
 	}
@@ -628,12 +656,7 @@ func (s *xtcpClientStream) downlinkLoop() error {
 			s.rxMu.Unlock()
 			return nil
 		}
-		mb := s.rxQueue[0]
-		s.rxQueue[0] = nil
-		s.rxQueue = s.rxQueue[1:]
-		if len(s.rxQueue) == 0 {
-			s.rxQueue = nil
-		}
+		mb := popMultiBuffer(&s.rxQueue)
 		s.rxMu.Unlock()
 
 		if err := s.link.Writer.WriteMultiBuffer(mb); err != nil {
@@ -663,13 +686,9 @@ func (s *xtcpClientStream) uplinkLoop(ctx context.Context, target net.Destinatio
 			isBulk := s.classifier.classify(time.Now(), int(chunk.Len()))
 			s.txMu.Unlock()
 
-			laneIdx := xtcpLaneFast
-			if isBulk {
-				laneIdx = xtcpLaneBulk
-			}
+			laneIdx := xtcpLaneIdx(isBulk)
 			worker, werr := s.xc.lanes[laneIdx].getOrOpen(ctx, s.xc)
 			if werr != nil && laneIdx == xtcpLaneBulk {
-				laneIdx = xtcpLaneFast
 				isBulk = false
 				worker, werr = s.xc.lanes[xtcpLaneFast].getOrOpen(ctx, s.xc)
 			}
@@ -679,17 +698,7 @@ func (s *xtcpClientStream) uplinkLoop(ctx context.Context, target net.Destinatio
 				return
 			}
 			s.bindCarrier(worker.carrier)
-
-			meta := FrameMetadata{
-				SessionStatus: SessionStatusKeep,
-				Option:        OptionSeq | OptionData,
-				GlobalID:      s.id,
-				Seq:           seq,
-			}
-			if isBulk {
-				meta.Option.Set(OptionBulk)
-			}
-			if werr := writeXTCPToCarrier(worker.carrier, meta, chunk); werr != nil {
+			if werr := writeXTCPToCarrier(worker.carrier, xtcpKeepMeta(s.id, seq, isBulk), chunk); werr != nil {
 				releaseMultiSlice(chunks[i+1:])
 				s.abort(werr)
 				return
@@ -711,16 +720,9 @@ func (s *xtcpClientStream) sendEnd(ctx context.Context) {
 	s.txSeq++
 	s.txMu.Unlock()
 
-	worker, err := s.xc.lanes[xtcpLaneFast].getOrOpen(ctx, s.xc)
-	if err != nil {
-		return
+	if worker, err := s.xc.lanes[xtcpLaneFast].getOrOpen(ctx, s.xc); err == nil {
+		_ = writeXTCPToCarrier(worker.carrier, xtcpEndMeta(s.id, seq), nil)
 	}
-	_ = writeXTCPToCarrier(worker.carrier, FrameMetadata{
-		SessionStatus: SessionStatusEnd,
-		Option:        OptionSeq,
-		GlobalID:      s.id,
-		Seq:           seq,
-	}, nil)
 }
 
 // --- Server ---
@@ -731,9 +733,7 @@ type xtcpManager struct {
 	sweeperStarted bool
 }
 
-var XTCPManager = &xtcpManager{
-	Map: make(map[[8]byte]*xtcpFlow),
-}
+var XTCPManager = &xtcpManager{Map: make(map[[8]byte]*xtcpFlow)}
 
 func (m *xtcpManager) ensureSweeperLocked() {
 	if m.sweeperStarted {
@@ -755,10 +755,10 @@ func (m *xtcpManager) sweep() {
 	m.Lock()
 	for id, f := range m.Map {
 		f.mu.Lock()
-		orphan := !f.started && now.Sub(f.lastActive) > xtcpServerIdleTimeout
-		dead := f.closed || (f.lanes[xtcpLaneFast] == nil && f.lanes[xtcpLaneBulk] == nil && now.Sub(f.lastActive) > xtcpServerIdleTimeout)
+		idle := now.Sub(f.lastActive) > xtcpServerIdleTimeout
+		dead := f.closed || (idle && (!f.started || (f.lanes[xtcpLaneFast] == nil && f.lanes[xtcpLaneBulk] == nil)))
 		f.mu.Unlock()
-		if orphan || dead {
+		if dead {
 			delete(m.Map, id)
 			expired = append(expired, f)
 		}
@@ -781,9 +781,8 @@ func (m *xtcpManager) detachCarrier(c *carrier) {
 				changed = true
 			}
 		}
-		bothGone := changed && f.lanes[xtcpLaneFast] == nil && f.lanes[xtcpLaneBulk] == nil
 		f.mu.Unlock()
-		if bothGone {
+		if changed {
 			delete(m.Map, id)
 			toAbort = append(toAbort, f)
 		}
@@ -878,11 +877,8 @@ func (f *xtcpFlow) abort() {
 	f.reorder.Close()
 	releaseMultiSlice(f.upQueue)
 	f.upQueue = nil
-	for i, c := range f.lanes {
-		if c != nil {
-			c.addXTCPActive(-1)
-			f.lanes[i] = nil
-		}
+	for i := range f.lanes {
+		f.bindLaneLocked(i, nil)
 	}
 	cancel := f.cancel
 	f.cancel = nil
@@ -895,13 +891,7 @@ func (f *xtcpFlow) abort() {
 
 func (f *xtcpFlow) popUpLocked() (buf.MultiBuffer, error, bool) {
 	if len(f.upQueue) > 0 {
-		mb := f.upQueue[0]
-		f.upQueue[0] = nil
-		f.upQueue = f.upQueue[1:]
-		if len(f.upQueue) == 0 {
-			f.upQueue = nil
-		}
-		return mb, nil, true
+		return popMultiBuffer(&f.upQueue), nil, true
 	}
 	if f.upEOF {
 		return nil, io.EOF, true
@@ -937,16 +927,15 @@ func (f *xtcpFlow) ReadMultiBufferTimeout(duration time.Duration) (buf.MultiBuff
 		f.mu.Unlock()
 	})
 	defer timer.Stop()
-	for !timedOut {
+	for {
 		if mb, err, done := f.popUpLocked(); done {
 			return mb, err
 		}
+		if timedOut {
+			return nil, buf.ErrReadTimeout
+		}
 		f.upCond.Wait()
 	}
-	if mb, err, done := f.popUpLocked(); done {
-		return mb, err
-	}
-	return nil, buf.ErrReadTimeout
 }
 
 func (f *xtcpFlow) Interrupt() {
@@ -996,16 +985,7 @@ func (f *xtcpFlow) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			releaseMultiSlice(chunks[i:])
 			return io.ErrClosedPipe
 		}
-		meta := FrameMetadata{
-			SessionStatus: SessionStatusKeep,
-			Option:        OptionSeq | OptionData,
-			GlobalID:      f.id,
-			Seq:           seq,
-		}
-		if usedBulk {
-			meta.Option.Set(OptionBulk)
-		}
-		if err := writeXTCPToCarrier(c, meta, chunk); err != nil {
+		if err := writeXTCPToCarrier(c, xtcpKeepMeta(f.id, seq, usedBulk), chunk); err != nil {
 			releaseMultiSlice(chunks[i+1:])
 			return err
 		}
@@ -1025,12 +1005,7 @@ func (f *xtcpFlow) Close() error {
 	f.txMu.Unlock()
 
 	if c, _ := f.pickDownlinkCarrier(false); c != nil {
-		_ = writeXTCPToCarrier(c, FrameMetadata{
-			SessionStatus: SessionStatusEnd,
-			Option:        OptionSeq,
-			GlobalID:      f.id,
-			Seq:           seq,
-		}, nil)
+		_ = writeXTCPToCarrier(c, xtcpEndMeta(f.id, seq), nil)
 	}
 	XTCPManager.remove(f.id, f)
 	f.abort()
@@ -1057,19 +1032,14 @@ func (w *ServerWorker) handleServerXTCPFrame(ctx context.Context, meta *FrameMet
 	}
 	XTCPManager.Unlock()
 
-	laneIdx := xtcpLaneFast
-	if meta.Option.Has(OptionBulk) {
-		laneIdx = xtcpLaneBulk
-	}
-
 	f.mu.Lock()
-	if f.closed {
+	if f.closed || f.upEOF {
 		f.mu.Unlock()
 		buf.ReleaseMulti(mb)
 		return nil
 	}
 	f.lastActive = time.Now()
-	f.bindLaneLocked(laneIdx, w.carrier)
+	f.bindLaneLocked(xtcpLaneIdx(meta.Option.Has(OptionBulk)), w.carrier)
 
 	ready, eof, err := f.reorder.Push(meta.Seq, mb, meta.SessionStatus == SessionStatusEnd)
 	if err != nil {
