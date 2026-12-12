@@ -8,23 +8,21 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
-func newLinkPair() (*transport.Link, *transport.Link) {
+func newLinkPair() (*buf.Link, *buf.Link) {
 	opt := pipe.WithoutSizeLimit()
 	uplinkReader, uplinkWriter := pipe.New(opt)
 	downlinkReader, downlinkWriter := pipe.New(opt)
 
-	uplink := &transport.Link{
+	uplink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
 
-	downlink := &transport.Link{
+	downlink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
@@ -33,14 +31,14 @@ func newLinkPair() (*transport.Link, *transport.Link) {
 }
 
 type TestDispatcher struct {
-	OnDispatch func(ctx context.Context, dest net.Destination) (*transport.Link, error)
+	OnDispatch func(ctx context.Context, dest net.Destination) (*buf.Link, error)
 }
 
-func (d *TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (d *TestDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	return d.OnDispatch(ctx, dest)
 }
 
-func (d *TestDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *TestDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	return nil
 }
 
@@ -52,10 +50,6 @@ func (d *TestDispatcher) Close() error {
 	return nil
 }
 
-func (*TestDispatcher) Type() interface{} {
-	return routing.DispatcherType()
-}
-
 func TestRegressionOutboundLeak(t *testing.T) {
 	originalOutbounds := []*session.Outbound{{}}
 	serverCtx := session.ContextWithOutbounds(context.Background(), originalOutbounds)
@@ -63,7 +57,7 @@ func TestRegressionOutboundLeak(t *testing.T) {
 	websiteUplink, websiteDownlink := newLinkPair()
 
 	dispatcher := TestDispatcher{
-		OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+		OnDispatch: func(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 			// emulate what DefaultRouter.Dispatch does, and mutate something on the context
 			ob := session.OutboundsFromContext(ctx)[0]
 			ob.Target = dest

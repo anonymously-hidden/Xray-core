@@ -16,7 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
-	core "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/masque"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -214,7 +214,7 @@ type InboundDetourConfig struct {
 }
 
 // Build implements Buildable.
-func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
+func (c *InboundDetourConfig) Build() (*configpb.InboundHandlerConfig, error) {
 	receiverSettings := &proxyman.ReceiverConfig{}
 
 	// TUN inbound doesn't need port configuration as it uses network interface instead
@@ -289,7 +289,7 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
 		return nil, err
 	}
 
-	return &core.InboundHandlerConfig{
+	return &configpb.InboundHandlerConfig{
 		Tag:              c.Tag,
 		ReceiverSettings: serial.ToTypedMessage(receiverSettings),
 		ProxySettings:    serial.ToTypedMessage(ts),
@@ -372,7 +372,7 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 				}
 			} else {
 				if c.Multiplex == nil {
-					c.Multiplex = &vless.Multiplex{Concurrency: 128}
+					c.Multiplex = &vless.Multiplex{MaxInnerConns: 128}
 				}
 				if c.Multiplex.XudpProxyUDP443 == "skip" {
 					return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
@@ -406,7 +406,7 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.Mu
 }
 
 // Build implements Buildable.
-func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
+func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) {
 	if c.ProxySettings != nil {
 		return nil, errors.PrintRemovedFeatureError(`outbound "proxySettings"`, `"streamSettings.sockopt.dialerProxy"`)
 	}
@@ -502,7 +502,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	}
 
 	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "splithttp" {
-		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.Concurrency != 0 {
+		if v, ok := ts.(*outbound.Config); ok && v.Multiplex != nil && v.Multiplex.MaxInnerConns != 0 {
 			errors.LogWarning(context.Background(), `ATTENTION: Using VLESS Multiplex over XHTTP XMUX`)
 		}
 	}
@@ -558,7 +558,7 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		mux.RegisterResumePolicy(c.Tag, c.MuxResume.ToPolicy())
 	}
 
-	return &core.OutboundHandlerConfig{
+	return &configpb.OutboundHandlerConfig{
 		SenderSettings: serial.ToTypedMessage(senderSettings),
 		Tag:            c.Tag,
 		ProxySettings:  serial.ToTypedMessage(ts),
@@ -721,7 +721,7 @@ func (c *Config) Override(o *Config, fn string) {
 }
 
 // Build implements Buildable.
-func (c *Config) Build() (*core.Config, error) {
+func (c *Config) Build() (*configpb.Config, error) {
 	for key, value := range c.Env {
 		if err := os.Setenv(key, value); err != nil {
 			return nil, errors.New("failed to apply environment configuration").Base(err)
@@ -732,7 +732,7 @@ func (c *Config) Build() (*core.Config, error) {
 		return nil, errors.New("failed to post-process configuration file").Base(err)
 	}
 
-	config := &core.Config{
+	config := &configpb.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&proxyman.OutboundConfig{}),

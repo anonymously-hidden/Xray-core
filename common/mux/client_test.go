@@ -11,11 +11,10 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/testing/mocks"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestIncrementalPickerFailure(t *testing.T) {
@@ -39,7 +38,7 @@ func TestClientWorkerEOF(t *testing.T) {
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
 	common.Must(writer.Close())
 
-	worker, err := mux.NewClientWorker(transport.Link{Reader: reader, Writer: writer}, mux.ClientStrategy{})
+	worker, err := mux.NewClientWorker(buf.Link{Reader: reader, Writer: writer}, mux.ClientStrategy{})
 	common.Must(err)
 
 	time.Sleep(time.Millisecond * 500)
@@ -55,7 +54,7 @@ func TestClientWorkerClose(t *testing.T) {
 	defer mockCtl.Finish()
 
 	r1, w1 := pipe.New(pipe.WithoutSizeLimit())
-	worker1, err := mux.NewClientWorker(transport.Link{
+	worker1, err := mux.NewClientWorker(buf.Link{
 		Reader: r1,
 		Writer: w1,
 	}, mux.ClientStrategy{
@@ -65,7 +64,7 @@ func TestClientWorkerClose(t *testing.T) {
 	common.Must(err)
 
 	r2, w2 := pipe.New(pipe.WithoutSizeLimit())
-	worker2, err := mux.NewClientWorker(transport.Link{
+	worker2, err := mux.NewClientWorker(buf.Link{
 		Reader: r2,
 		Writer: w2,
 	}, mux.ClientStrategy{
@@ -91,7 +90,7 @@ func TestClientWorkerClose(t *testing.T) {
 	ctx1 := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80),
 	}})
-	common.Must(manager.Dispatch(ctx1, &transport.Link{
+	common.Must(manager.Dispatch(ctx1, &buf.Link{
 		Reader: tr1,
 		Writer: tw1,
 	}))
@@ -108,7 +107,7 @@ func TestClientWorkerClose(t *testing.T) {
 	ctx2 := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: net.TCPDestination(net.DomainAddress("www.example.com"), 80),
 	}})
-	common.Must(manager.Dispatch(ctx2, &transport.Link{
+	common.Must(manager.Dispatch(ctx2, &buf.Link{
 		Reader: tr2,
 		Writer: tw2,
 	}))
@@ -120,7 +119,7 @@ func TestClientWorkerClose(t *testing.T) {
 func TestClientWorkerUDPSource(t *testing.T) {
 	downR, downW := pipe.New(pipe.WithoutSizeLimit())
 	upR, upW := pipe.New(pipe.WithoutSizeLimit())
-	worker, err := mux.NewClientWorker(transport.Link{Reader: downR, Writer: upW}, mux.ClientStrategy{})
+	worker, err := mux.NewClientWorker(buf.Link{Reader: downR, Writer: upW}, mux.ClientStrategy{})
 	common.Must(err)
 
 	inR, inW := pipe.New(pipe.WithoutSizeLimit())
@@ -128,7 +127,7 @@ func TestClientWorkerUDPSource(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
 		Target: net.UDPDestination(net.ParseAddress("8.8.8.8"), 53),
 	}})
-	if !worker.Dispatch(ctx, &transport.Link{Reader: inR, Writer: outW}) {
+	if !worker.Dispatch(ctx, &buf.Link{Reader: inR, Writer: outW}) {
 		t.Fatal("failed to dispatch")
 	}
 	b := buf.New()

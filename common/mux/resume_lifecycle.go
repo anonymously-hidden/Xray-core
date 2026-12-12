@@ -15,12 +15,11 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 var (
@@ -233,7 +232,7 @@ func (m *ClientWorker) serveCarrier(p proxy.Outbound, d internet.Dialer, uplinkR
 	m.setCarrierCancel(cancel)
 
 	pumpDone := make(chan error, 1)
-	go func() { pumpDone <- p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d) }()
+	go func() { pumpDone <- p.Process(ctx, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter}, d) }()
 	var errP error
 	select {
 	case errP = <-pumpDone:
@@ -403,7 +402,7 @@ func (m *ClientWorker) redialAttempt(p proxy.Outbound, d internet.Dialer, target
 	pumpDone := make(chan error, 1)
 	go func() {
 		defer cancel()
-		pumpDone <- p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d)
+		pumpDone <- p.Process(ctx, &buf.Link{Reader: uplinkReader, Writer: downlinkWriter}, d)
 		if m.done.Done() {
 			return
 		}

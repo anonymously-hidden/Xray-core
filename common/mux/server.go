@@ -7,18 +7,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type Server struct {
@@ -26,21 +24,12 @@ type Server struct {
 }
 
 // NewServer creates a new mux.Server.
-func NewServer(ctx context.Context) *Server {
-	s := &Server{}
-	core.RequireFeatures(ctx, func(d routing.Dispatcher) {
-		s.dispatcher = d
-	})
-	return s
-}
-
-// Type implements common.HasType.
-func (s *Server) Type() interface{} {
-	return s.dispatcher.Type()
+func NewServer(dispatcher routing.Dispatcher) *Server {
+	return &Server{dispatcher: dispatcher}
 }
 
 // Dispatch implements routing.Dispatcher
-func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	// Only v1.mux.cool is magic: version negotiation is in-band via the
 	// first frame (Resume announce), so every protocol keeps its Mux
 	// command path. v2.mux.cool is retired (it went out as plain TCP).
@@ -52,7 +41,7 @@ func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*transport
 	uplinkReader, uplinkWriter := pipe.New(opts...)
 	downlinkReader, downlinkWriter := pipe.New(opts...)
 
-	_, err := NewServerWorker(ctx, s.dispatcher, &transport.Link{
+	_, err := NewServerWorker(ctx, s.dispatcher, &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	})
@@ -60,11 +49,11 @@ func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*transport
 		return nil, err
 	}
 
-	return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+	return &buf.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
 }
 
 // DispatchLink implements routing.Dispatcher
-func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	if dest.Address != muxCoolAddress {
 		return s.dispatcher.DispatchLink(ctx, dest, link)
 	}
@@ -91,7 +80,7 @@ func (s *Server) Close() error {
 
 type ServerWorker struct {
 	dispatcher routing.Dispatcher
-	link       *transport.Link
+	link       *buf.Link
 	// sessionManager and gate are swapped by park/adopt while monitor and
 	// handlers read them: atomic pointers so the swap is race-free.
 	sessionManager atomic.Pointer[SessionManager]
@@ -133,11 +122,11 @@ type ServerWorker struct {
 	quiesced chan struct{}
 }
 
-func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *transport.Link) (*ServerWorker, error) {
+func NewServerWorker(ctx context.Context, d routing.Dispatcher, link *buf.Link) (*ServerWorker, error) {
 	if link != nil && link.Writer != nil {
 		bw := buf.NewBufferedWriter(link.Writer)
 		_ = bw.SetBuffered(false)
-		link = &transport.Link{Reader: link.Reader, Writer: bw}
+		link = &buf.Link{Reader: link.Reader, Writer: bw}
 	}
 	worker := &ServerWorker{
 		dispatcher: d,
@@ -736,7 +725,7 @@ func (w *ServerWorker) run(ctx context.Context) {
 // preserved via WithoutCancel, but carrier death no longer cancels parked
 // sessions' outbounds. The cancel is stored on the Session and invoked on
 // Close, so closed sessions never leak. v1 path keeps the carrier ctx.
-func (w *ServerWorker) dispatchLink(ctx context.Context, dest net.Destination) (*transport.Link, context.CancelFunc, error) {
+func (w *ServerWorker) dispatchLink(ctx context.Context, dest net.Destination) (*buf.Link, context.CancelFunc, error) {
 	dctx := ctx
 	var cancel context.CancelFunc
 	if w.resumeHasToken {

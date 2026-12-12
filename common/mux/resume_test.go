@@ -16,10 +16,9 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestResumePolicyDefaults(t *testing.T) {
@@ -948,7 +947,7 @@ func TestClientReadLoopExitsAfterRealSwap(t *testing.T) {
 	downR, _ := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	_, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	worker, err := mux.NewClientWorkerWithResume(
-		transport.Link{Reader: downR, Writer: upW},
+		buf.Link{Reader: downR, Writer: upW},
 		mux.ClientStrategy{MaxConcurrency: 8},
 		mux.DefaultResumePolicy(),
 	)
@@ -965,7 +964,7 @@ func TestClientReadLoopExitsAfterRealSwap(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+	if !worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW}) {
 		t.Fatal("dispatch rejected")
 	}
 	before := mux.WorkerRxValueForTest(worker)
@@ -1210,12 +1209,12 @@ func TestLiveRegRejectsClobberByWrongUserOrOlderEpoch(t *testing.T) {
 	defer w1.Close()
 	defer w2.Close()
 
-	sw1, err := mux.NewServerWorker(context.Background(), nil, &transport.Link{Reader: r1, Writer: w1})
+	sw1, err := mux.NewServerWorker(context.Background(), nil, &buf.Link{Reader: r1, Writer: w1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sw1.Close()
-	sw2, err := mux.NewServerWorker(context.Background(), nil, &transport.Link{Reader: r2, Writer: w2})
+	sw2, err := mux.NewServerWorker(context.Background(), nil, &buf.Link{Reader: r2, Writer: w2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1243,7 +1242,7 @@ func TestClientReadLoopExitsOnStaleGen(t *testing.T) {
 	downR, _ := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	_, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	worker, err := mux.NewClientWorkerWithResume(
-		transport.Link{Reader: downR, Writer: upW},
+		buf.Link{Reader: downR, Writer: upW},
 		mux.ClientStrategy{MaxConcurrency: 8},
 		mux.DefaultResumePolicy(),
 	)

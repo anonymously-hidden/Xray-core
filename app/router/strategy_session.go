@@ -13,11 +13,11 @@ import (
 	"golang.org/x/net/publicsuffix"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/features/stats"
 )
 
 const (
@@ -100,7 +100,7 @@ type stallState struct {
 	lastUsed int64
 }
 
-type statsHolder struct{ m stats.Manager }
+type statsHolder struct{ m *stats.Instance }
 
 type SessionRoundRobinStrategy struct {
 	rr  *RoundRobinStrategy
@@ -138,7 +138,7 @@ func NewSessionRoundRobinStrategy(fallbackTag string, ts *serial.TypedMessage) (
 		return nil, err
 	}
 	s := &SessionRoundRobinStrategy{
-		rr:       &RoundRobinStrategy{FallbackTag: fallbackTag},
+		rr:       &RoundRobinStrategy{},
 		cfg:      cfg,
 		ttl:      time.Duration(cfg.TTLSec) * time.Second,
 		sessions: make(map[string]*sessionEntry),
@@ -150,12 +150,14 @@ func NewSessionRoundRobinStrategy(fallbackTag string, ts *serial.TypedMessage) (
 	return s, nil
 }
 
-func (s *SessionRoundRobinStrategy) InjectContext(ctx context.Context) {
-	s.rr.InjectContext(ctx)
-	if s.cfg.Balance == "traffic" {
-		_ = core.OptionalFeatures(ctx, func(m stats.Manager) {
-			s.statsMgr.Store(&statsHolder{m: m})
-		})
+func (s *SessionRoundRobinStrategy) SetObservatory(ctx context.Context, observer observatory.Observatory) {
+	s.rr.ctx = ctx
+	s.rr.observatory = observer
+}
+
+func (s *SessionRoundRobinStrategy) SetStats(m *stats.Instance) {
+	if s.cfg.Balance == "traffic" && m != nil {
+		s.statsMgr.Store(&statsHolder{m: m})
 	}
 }
 

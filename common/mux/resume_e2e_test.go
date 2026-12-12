@@ -17,16 +17,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // echoDispatcher returns links that echo everything back. The echo dies
@@ -35,11 +34,10 @@ import (
 // regression (and one that survives proves the fix).
 type echoDispatcher struct{}
 
-func (echoDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (echoDispatcher) Start() error      { return nil }
-func (echoDispatcher) Close() error      { return nil }
+func (echoDispatcher) Start() error { return nil }
+func (echoDispatcher) Close() error { return nil }
 
-func (echoDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+func (echoDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*buf.Link, error) {
 	upR, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	downR, downW := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	go func() {
@@ -52,10 +50,10 @@ func (echoDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*tran
 		downR.Interrupt()
 		_ = downW.Close()
 	}()
-	return &transport.Link{Reader: downR, Writer: upW}, nil
+	return &buf.Link{Reader: downR, Writer: upW}, nil
 }
 
-func (echoDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+func (echoDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *buf.Link) error {
 	return errors.New("echoDispatcher: DispatchLink unused")
 }
 
@@ -116,7 +114,7 @@ type carrierHarness struct {
 	servers  []*mux.ServerWorker
 }
 
-func (h *carrierHarness) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+func (h *carrierHarness) Process(ctx context.Context, link *buf.Link, d internet.Dialer) error {
 	h.mu.Lock()
 	if h.failLeft > 0 {
 		h.failLeft--
@@ -135,7 +133,7 @@ func (h *carrierHarness) Process(ctx context.Context, link *transport.Link, d in
 	h.mu.Lock()
 	upR, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	downR, downW := pipe.New(pipe.WithSizeLimit(64 * 1024))
-	srv, err := mux.NewServerWorker(ctx, h.disp, &transport.Link{Reader: upR, Writer: downW})
+	srv, err := mux.NewServerWorker(ctx, h.disp, &buf.Link{Reader: upR, Writer: downW})
 	if err != nil {
 		h.mu.Unlock()
 		return err
@@ -251,7 +249,7 @@ func newE2EFixture(t *testing.T, h *carrierHarness, dialer internet.Dialer, poli
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	if !worker.Dispatch(ctx, &transport.Link{Reader: upR, Writer: downW}) {
+	if !worker.Dispatch(ctx, &buf.Link{Reader: upR, Writer: downW}) {
 		t.Fatal("worker.Dispatch rejected the session")
 	}
 	return &e2eFixture{worker: worker, appUpW: upW, appDnR: downR}
@@ -529,7 +527,7 @@ func TestResumeTruncatedFrameParks(t *testing.T) {
 	downR, downW := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	upR, upW := pipe.New(pipe.WithSizeLimit(64 * 1024))
 	worker, err := mux.NewClientWorkerWithResume(
-		transport.Link{Reader: downR, Writer: upW},
+		buf.Link{Reader: downR, Writer: upW},
 		mux.ClientStrategy{MaxConcurrency: 8},
 		mux.DefaultResumePolicy(),
 	)
@@ -544,7 +542,7 @@ func TestResumeTruncatedFrameParks(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+	if !worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW}) {
 		t.Fatal("dispatch rejected")
 	}
 
@@ -611,7 +609,7 @@ func TestResumeE2ENewPayloadCutSurvives(t *testing.T) {
 // (close promptly) instead of suspending for the whole episode.
 type oldServer struct{}
 
-func (oldServer) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+func (oldServer) Process(ctx context.Context, link *buf.Link, d internet.Dialer) error {
 	conn, err := d.Dial(ctx, net.TCPDestination(net.DomainAddress("v1.mux.cool"), 9527))
 	if err != nil {
 		return err
@@ -685,7 +683,7 @@ func TestResumeE2ENeverConnectedFailsFast(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW})
+	worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW})
 
 	deadline := time.Now().Add(5 * time.Second)
 	for !worker.Closed() && time.Now().Before(deadline) {
@@ -720,7 +718,7 @@ func TestResumeE2EOldServerFallsBackFast(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW})
+	worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW})
 
 	// Instant-death handshake with zero traffic: fallback closes the
 	// worker instead of parking it for the episode.
@@ -744,7 +742,7 @@ type slowOldServer struct {
 	delay time.Duration
 }
 
-func (s slowOldServer) Process(ctx context.Context, link *transport.Link, d internet.Dialer) error {
+func (s slowOldServer) Process(ctx context.Context, link *buf.Link, d internet.Dialer) error {
 	conn, err := d.Dial(ctx, net.TCPDestination(net.DomainAddress("old.example"), 443))
 	if err != nil {
 		return err
@@ -793,7 +791,7 @@ func TestResumeE2ESlowOldServerFallsBack(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW})
+	worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW})
 
 	deadline := time.Now().Add(5 * time.Second)
 	for !worker.Closed() && time.Now().Before(deadline) {
@@ -838,7 +836,7 @@ func TestV2BannedFactoryCreatesPureV1Worker(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+	if !worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW}) {
 		t.Fatal("dispatch rejected")
 	}
 	// Stream > MaxStreamBuffer (128KB > 64KB) with zero Ack frames: pure v1 must not block.
@@ -959,7 +957,7 @@ func TestServerWorkerDoesNotParkOnOverRangeAckOrUnknownStatus(t *testing.T) {
 				}
 			}()
 
-			sw, err := mux.NewServerWorker(context.Background(), echoDispatcher{}, &transport.Link{Reader: upR, Writer: dnW})
+			sw, err := mux.NewServerWorker(context.Background(), echoDispatcher{}, &buf.Link{Reader: upR, Writer: dnW})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1012,7 +1010,7 @@ func TestClientRejectsOverRangeAck(t *testing.T) {
 	defer downW.Close()
 	defer upR.Interrupt()
 	worker, err := mux.NewClientWorkerWithResume(
-		transport.Link{Reader: downR, Writer: upW},
+		buf.Link{Reader: downR, Writer: upW},
 		mux.ClientStrategy{MaxConcurrency: 8},
 		mux.DefaultResumePolicy(),
 	)
@@ -1086,7 +1084,7 @@ func TestSlowInitialDialDoesNotTriggerHalfOpenOrV1Fallback(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+	if !worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW}) {
 		t.Fatal("dispatch rejected")
 	}
 	msg := []byte("hello-across-slow-initial-dial")
@@ -1115,7 +1113,7 @@ type blackholeFirstProxy struct {
 	calls atomic.Int32
 }
 
-func (p *blackholeFirstProxy) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (p *blackholeFirstProxy) Process(ctx context.Context, link *buf.Link, dialer internet.Dialer) error {
 	if p.calls.Add(1) == 1 {
 		conn, err := dialer.Dial(ctx, net.TCPDestination(net.DomainAddress("example.com"), 443))
 		if err != nil {
@@ -1167,7 +1165,7 @@ func TestHalfOpenOnInitialCarrierRedialsInsteadOfV1Fallback(t *testing.T) {
 	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
 		{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)},
 	})
-	if !worker.Dispatch(ctx, &transport.Link{Reader: appUpR, Writer: appDnW}) {
+	if !worker.Dispatch(ctx, &buf.Link{Reader: appUpR, Writer: appDnW}) {
 		t.Fatal("dispatch rejected")
 	}
 	msg := []byte("survive-half-open-first-carrier")

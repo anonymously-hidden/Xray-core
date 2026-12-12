@@ -7,8 +7,8 @@ import (
 
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 type fakeRouteCtx struct {

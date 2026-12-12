@@ -12,15 +12,14 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type ClientManager struct {
@@ -28,7 +27,7 @@ type ClientManager struct {
 	Picker  WorkerPicker
 }
 
-func (m *ClientManager) Dispatch(ctx context.Context, link *transport.Link) error {
+func (m *ClientManager) Dispatch(ctx context.Context, link *buf.Link) error {
 	for i := 0; i < 16; i++ {
 		worker, err := m.Picker.PickAvailable()
 		if err != nil {
@@ -159,7 +158,7 @@ func (f *DialingWorkerFactory) Create() (*ClientWorker, error) {
 		policy = DisabledPolicy()
 	}
 
-	c, err := NewClientWorkerWithResume(transport.Link{
+	c, err := NewClientWorkerWithResume(buf.Link{
 		Reader: downlinkReader,
 		Writer: upLinkWriter,
 	}, f.Strategy, policy)
@@ -223,7 +222,7 @@ type ClientStrategy struct {
 
 type ClientWorker struct {
 	sessionManager *SessionManager
-	link           transport.Link
+	link           buf.Link
 	done           *done.Instance
 	timer          *time.Ticker
 	strategy       ClientStrategy
@@ -318,13 +317,13 @@ var deliverInDelay atomic.Int64
 var deliverCycles atomic.Int64
 
 // NewClientWorker creates a new mux.Client.
-func NewClientWorker(stream transport.Link, s ClientStrategy) (*ClientWorker, error) {
+func NewClientWorker(stream buf.Link, s ClientStrategy) (*ClientWorker, error) {
 	return NewClientWorkerWithResume(stream, s, DisabledPolicy())
 }
 
 // NewClientWorkerWithResume creates a mux client with opt-in resume policy.
 // Flag-off (DisabledPolicy) follows the exact v1 path with zero extra cost.
-func NewClientWorkerWithResume(stream transport.Link, s ClientStrategy, policy ResumePolicy) (*ClientWorker, error) {
+func NewClientWorkerWithResume(stream buf.Link, s ClientStrategy, policy ResumePolicy) (*ClientWorker, error) {
 	var token [16]byte
 	if policy.Enabled {
 		var err error
@@ -462,7 +461,7 @@ func (m *ClientWorker) IsFull() bool {
 	return false
 }
 
-func (m *ClientWorker) Dispatch(ctx context.Context, link *transport.Link) bool {
+func (m *ClientWorker) Dispatch(ctx context.Context, link *buf.Link) bool {
 	if m.IsFull() || m.IsSuspended() {
 		return false
 	}
