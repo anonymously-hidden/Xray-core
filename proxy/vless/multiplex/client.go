@@ -377,7 +377,7 @@ type ClientWorker struct {
 
 func NewClientWorker(ctx context.Context, stream buf.Link, strategy ClientStrategy) *ClientWorker {
 	c := &ClientWorker{carrier: newCarrier(ctx, stream, 16*time.Second, true), strategy: strategy}
-	go c.runPhys(context.Background(), 0, stream.Reader, nil, nil)
+	go c.run(ctx, nil)
 	return c
 }
 

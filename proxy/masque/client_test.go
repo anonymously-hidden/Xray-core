@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
@@ -35,7 +36,7 @@ func TestGetTunnelFallsBack(t *testing.T) {
 		return failedTunnel(refused)
 	})
 	for i := 0; i < 5; i++ {
-		if _, got, err := c.getTunnel(context.Background(), nil); err != nil || got != healthy {
+		if _, got, err := c.getTunnel(context.Background()); err != nil || got != healthy {
 			t.Fatalf("flow %d: got %p, %v instead of the healthy tunnel", i, got, err)
 		}
 	}
@@ -51,7 +52,7 @@ func TestGetTunnelFailsWithoutTunnels(t *testing.T) {
 		return failedTunnel(refused)
 	})
 	for i := 0; i < 2; i++ {
-		if _, _, err := c.getTunnel(context.Background(), nil); err != refused {
+		if _, _, err := c.getTunnel(context.Background()); err != refused {
 			t.Fatalf("flow %d: got %v instead of %v", i, err, refused)
 		}
 	}
@@ -79,17 +80,19 @@ func TestEstablishRetriesTransientDialErrors(t *testing.T) {
 	transient := errors.New("publicKey mismatch")
 	attempts := 0
 	c := &Client{
+		parent: &proxyman.Handler{
+			Transport: stubDialer{dial: func(ctx context.Context, _ net.Destination) (stat.Connection, error) {
+				attempts++
+				if attempts < 3 {
+					return nil, transient
+				}
+				return dummyConn{}, nil
+			}},
+		},
 		ctx:    context.Background(),
 		server: &protocol.ServerSpec{Destination: net.TCPDestination(net.IPAddress([]byte{162, 159, 198, 54}), 443)},
 	}
-	d := stubDialer{dial: func(ctx context.Context, _ net.Destination) (stat.Connection, error) {
-		attempts++
-		if attempts < 3 {
-			return nil, transient
-		}
-		return dummyConn{}, nil
-	}}
-	_, err := c.establish(context.Background(), d)
+	_, err := c.establish(context.Background())
 	if err == nil {
 		t.Fatal("expected non-masque error after dummyConn dial")
 	}
@@ -102,15 +105,17 @@ func TestEstablishStopsOnCancel(t *testing.T) {
 	clientCtx, cancel := context.WithCancel(context.Background())
 	attempts := 0
 	c := &Client{
+		parent: &proxyman.Handler{
+			Transport: stubDialer{dial: func(ctx context.Context, _ net.Destination) (stat.Connection, error) {
+				attempts++
+				cancel()
+				return nil, context.Canceled
+			}},
+		},
 		ctx:    clientCtx,
 		server: &protocol.ServerSpec{Destination: net.TCPDestination(net.IPAddress([]byte{162, 159, 198, 54}), 443)},
 	}
-	d := stubDialer{dial: func(ctx context.Context, _ net.Destination) (stat.Connection, error) {
-		attempts++
-		cancel()
-		return nil, context.Canceled
-	}}
-	if _, err := c.establish(context.Background(), d); !errors.Is(err, context.Canceled) {
+	if _, err := c.establish(context.Background()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
 	}
 	if attempts != 1 {
