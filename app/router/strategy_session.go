@@ -14,7 +14,6 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/xtls/xray-core/app/observatory"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/serial"
@@ -180,7 +179,7 @@ func (s *SessionRoundRobinStrategy) PickOutbound(tags []string) string {
 	return tag
 }
 
-func (s *SessionRoundRobinStrategy) PickOutboundWithContext(ctx routing.Context, tags []string) string {
+func (s *SessionRoundRobinStrategy) PickOutboundWithContext(ctx *Context, tags []string) string {
 	alive := s.rr.aliveTags(tags)
 	if len(alive) == 0 {
 		return ""
@@ -232,8 +231,8 @@ func (s *SessionRoundRobinStrategy) purgeLocked(now time.Time) {
 	}
 }
 
-func (s *SessionRoundRobinStrategy) sessionKey(ctx routing.Context) string {
-	if s.cfg.Key == "none" {
+func (s *SessionRoundRobinStrategy) sessionKey(ctx *Context) string {
+	if ctx == nil || s.cfg.Key == "none" {
 		return ""
 	}
 	src := ""
@@ -253,8 +252,8 @@ func (s *SessionRoundRobinStrategy) sessionKey(ctx routing.Context) string {
 	return src + "|" + host
 }
 
-func sessionTargetHost(ctx routing.Context) string {
-	if d := ctx.GetTargetDomain(); d != "" {
+func sessionTargetHost(ctx *Context) string {
+	if d := ctx.TargetDomain; d != "" {
 		return strings.ToLower(d)
 	}
 	if ips := ctx.GetTargetIPs(); len(ips) > 0 {

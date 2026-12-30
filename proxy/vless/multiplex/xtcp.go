@@ -526,10 +526,7 @@ func (s *xtcpClientStream) bindBulkLane() {
 	_ = writeXTCPToCarrier(w.carrier, bindMeta, nil)
 }
 
-func (xc *xtcpClient) Dispatch(ctx context.Context, link *buf.Link) error {
-	outbounds := session.OutboundsFromContext(ctx)
-	target := outbounds[len(outbounds)-1].Target
-
+func (xc *xtcpClient) Dispatch(ctx context.Context, link *buf.Link, target net.Destination) error {
 	s, err := xc.allocStream(link)
 	if err != nil {
 		return err

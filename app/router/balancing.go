@@ -6,7 +6,6 @@ import (
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/app/outbound"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 )
 
@@ -19,7 +18,7 @@ type BalancingPrincipleTarget interface {
 }
 
 type ContextBalancingStrategy interface {
-	PickOutboundWithContext(ctx routing.Context, tags []string) string
+	PickOutboundWithContext(ctx *Context, tags []string) string
 }
 
 type RoundRobinStrategy struct {
@@ -85,7 +84,7 @@ func (b *Balancer) PickOutbound() (string, error) {
 	return b.PickOutboundWithContext(nil)
 }
 
-func (b *Balancer) PickOutboundWithContext(ctx routing.Context) (string, error) {
+func (b *Balancer) PickOutboundWithContext(ctx *Context) (string, error) {
 	candidates, err := b.SelectOutbounds()
 	if err != nil {
 		if b.fallbackTag != "" {

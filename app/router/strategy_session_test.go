@@ -1,32 +1,25 @@
 package router
 
 import (
-	gonet "net"
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-type fakeRouteCtx struct {
-	routing.Context
-	src    string
-	domain string
+func sessionRoute(t *testing.T, src, domain string) *Context {
+	t.Helper()
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{
+		Source: net.TCPDestination(net.ParseAddress(src), 1234),
+	})
+	return ContextFromSession(session.ContextWithOutbound(ctx, &session.Outbound{
+		Target:      net.TCPDestination(net.LocalHostIP, 443),
+		RouteTarget: net.TCPDestination(net.DomainAddress(domain), 443),
+	}))
 }
-
-func (c fakeRouteCtx) GetSourceIPs() []gonet.IP {
-	if c.src == "" {
-		return nil
-	}
-	return []gonet.IP{gonet.ParseIP(c.src)}
-}
-
-func (c fakeRouteCtx) GetTargetDomain() string { return c.domain }
-
-func (c fakeRouteCtx) GetTargetIPs() []gonet.IP { return nil }
 
 func newTestSession(t *testing.T, settings string) *SessionRoundRobinStrategy {
 	t.Helper()
@@ -35,11 +28,6 @@ func newTestSession(t *testing.T, settings string) *SessionRoundRobinStrategy {
 		t.Fatal(err)
 	}
 	return s
-}
-
-func pick(t *testing.T, s *SessionRoundRobinStrategy, ctx fakeRouteCtx, tags []string) string {
-	t.Helper()
-	return s.PickOutboundWithContext(ctx, tags)
 }
 
 func TestSessionRoundRobinAffinity(t *testing.T) {
@@ -57,7 +45,7 @@ func TestSessionRoundRobinAffinity(t *testing.T) {
 		{"2.2.2.2", "www.a.com", "B"},
 	}
 	for i, st := range steps {
-		if got := pick(t, s, fakeRouteCtx{src: st.src, domain: st.domain}, tags); got != st.want {
+		if got := s.PickOutboundWithContext(sessionRoute(t, st.src, st.domain), tags); got != st.want {
 			t.Fatalf("step %d (%s,%s): want %s got %s", i, st.src, st.domain, st.want, got)
 		}
 	}
@@ -66,10 +54,11 @@ func TestSessionRoundRobinAffinity(t *testing.T) {
 func TestSessionRoundRobinTTLExpiry(t *testing.T) {
 	s := newTestSession(t, `{}`)
 	tags := []string{"A", "B", "C"}
-	if got := pick(t, s, fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}, tags); got != "A" {
+	ctx := sessionRoute(t, "1.1.1.1", "a.com")
+	if got := s.PickOutboundWithContext(ctx, tags); got != "A" {
 		t.Fatalf("want A got %s", got)
 	}
-	if got := pick(t, s, fakeRouteCtx{src: "1.1.1.1", domain: "b.com"}, tags); got != "B" {
+	if got := s.PickOutboundWithContext(sessionRoute(t, "1.1.1.1", "b.com"), tags); got != "B" {
 		t.Fatalf("want B got %s", got)
 	}
 	s.mu.Lock()
@@ -77,7 +66,7 @@ func TestSessionRoundRobinTTLExpiry(t *testing.T) {
 		e.expires = time.Now().Add(-time.Second)
 	}
 	s.mu.Unlock()
-	if got := pick(t, s, fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}, tags); got != "C" {
+	if got := s.PickOutboundWithContext(ctx, tags); got != "C" {
 		t.Fatalf("want C after expiry got %s", got)
 	}
 }
@@ -85,16 +74,17 @@ func TestSessionRoundRobinTTLExpiry(t *testing.T) {
 func TestSessionRoundRobinMissingTag(t *testing.T) {
 	s := newTestSession(t, `{}`)
 	full := []string{"A", "B", "C"}
-	first := pick(t, s, fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}, full)
+	ctx := sessionRoute(t, "1.1.1.1", "a.com")
+	first := s.PickOutboundWithContext(ctx, full)
 	if first != "A" {
 		t.Fatalf("want A got %s", first)
 	}
 	narrow := []string{"B", "C"}
-	less := pick(t, s, fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}, narrow)
+	less := s.PickOutboundWithContext(ctx, narrow)
 	if less == "A" {
 		t.Fatal("dead tag A must not be returned")
 	}
-	if again := pick(t, s, fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}, narrow); again != less {
+	if again := s.PickOutboundWithContext(ctx, narrow); again != less {
 		t.Fatalf("repeat must return same value: %s then %s", less, again)
 	}
 }
@@ -106,11 +96,11 @@ func TestSessionRoundRobinTraffic(t *testing.T) {
 		return used[tag], true
 	}
 	tags := []string{"A", "B", "C"}
-	if got := pick(t, s, fakeRouteCtx{}, tags); got != "C" {
+	if got := s.PickOutboundWithContext(&Context{}, tags); got != "C" {
 		t.Fatalf("want C (lowest score 1.5e6) got %s", got)
 	}
 	used["C"] = 20000000
-	if got := pick(t, s, fakeRouteCtx{}, tags); got != "B" {
+	if got := s.PickOutboundWithContext(&Context{}, tags); got != "B" {
 		t.Fatalf("want B got %s", got)
 	}
 }
@@ -138,7 +128,7 @@ func TestSessionStallEjection(t *testing.T) {
 		return used[tag], true
 	}
 	tags := []string{"A", "B", "C"}
-	ctx := fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}
+	ctx := sessionRoute(t, "1.1.1.1", "a.com")
 	for i := 0; i < 3; i++ {
 		if got := s.PickOutboundWithContext(ctx, tags); got != "C" {
 			t.Fatalf("pick %d: want C got %s", i, got)
@@ -165,7 +155,7 @@ func TestSessionStallUnpinsDomain(t *testing.T) {
 		return used[tag], true
 	}
 	tags := []string{"A", "B", "C"}
-	ctx := fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}
+	ctx := sessionRoute(t, "1.1.1.1", "a.com")
 	for i := 0; i < 3; i++ {
 		if got := s.PickOutboundWithContext(ctx, tags); got != "C" {
 			t.Fatalf("pick %d: want C got %s", i, got)
@@ -186,9 +176,10 @@ func TestSessionStallProgressClears(t *testing.T) {
 		return used[tag], true
 	}
 	tags := []string{"A", "B", "C"}
+	ctx := sessionRoute(t, "1.1.1.1", "a.com")
 	for i := 0; i < 6; i++ {
 		used["C"] += 1000
-		s.PickOutboundWithContext(fakeRouteCtx{src: "1.1.1.1", domain: "a.com"}, tags)
+		s.PickOutboundWithContext(ctx, tags)
 	}
 	s.mu.Lock()
 	held := !s.stall["C"].until.IsZero()

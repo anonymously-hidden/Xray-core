@@ -7,7 +7,6 @@ import (
 
 	"github.com/xtls/xray-core/app/observatory"
 	"github.com/xtls/xray-core/app/outbound"
-	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/errors"
 )
 
@@ -19,7 +18,7 @@ type Rule struct {
 	Webhook   *WebhookNotifier
 }
 
-func (r *Rule) GetTagWithContext(ctx routing.Context) (string, error) {
+func (r *Rule) GetTagWithContext(ctx *Context) (string, error) {
 	if r.Balancer != nil {
 		return r.Balancer.PickOutboundWithContext(ctx)
 	}
@@ -31,7 +30,7 @@ func (r *Rule) GetTag() (string, error) {
 }
 
 // Apply checks rule matching of current routing context.
-func (r *Rule) Apply(ctx routing.Context) bool {
+func (r *Rule) Apply(ctx *Context) bool {
 	return r.Condition.Apply(ctx)
 }
 
@@ -68,6 +67,14 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 
 	if rr.VlessRouteList != nil {
 		conds.Add(NewPortMatcher(rr.VlessRouteList, MatcherAsType_VlessRoute))
+	}
+
+	if rr.UserLevelList != nil {
+		matcher, err := NewUserLevelMatcher(rr.UserLevelList)
+		if err != nil {
+			return nil, err
+		}
+		conds.Add(matcher)
 	}
 
 	if len(rr.UserEmail) > 0 {
