@@ -28,6 +28,30 @@ func readAll(reader buf.Reader) (buf.MultiBuffer, error) {
 	return mb, nil
 }
 
+func TestResumeBulkReplay(t *testing.T) {
+	var wire, replay buf.MultiBufferContainer
+	defer wire.Close()
+	defer replay.Close()
+	gate := newCarrierGate(&wire, t.Context().Done(), DefaultResumePolicy())
+	s := &Session{ID: 1, target: net.TCPDestination(net.LocalHostIP, 443), parent: new(carrier), resumeWriter: gate}
+	s.parent.gate.Store(gate)
+	s.txBytes.Store(bulkGraduateBytes - 1)
+	for _, b := range []byte{'a', 'b'} {
+		common.Must(s.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte{b})}))
+	}
+
+	// Keep the wire flags compatible with previous resume peers at the cutoff.
+	const counted = "\x00\x04\x00\x01\x02\x01\x00\x01a"
+	const bulk = "\x00\x04\x00\x01\x02\x09\x00\x01b"
+	if got := wire.String(); got != counted+bulk {
+		t.Fatalf("unexpected TCP frames: %x", got)
+	}
+	common.Must(gate.flushSinceEpoch(0, gate.swapTarget(&replay)))
+	if got := replay.String(); got != counted || gate.TxCount() != 1 {
+		t.Fatalf("replayed %x with count %d, want only the first frame", got, gate.TxCount())
+	}
+}
+
 func TestReaderWriter(t *testing.T) {
 	pReader, pWriter := pipe.New(pipe.WithSizeLimit(1024))
 

@@ -327,44 +327,31 @@ func readControlFrame(reader io.Reader) ([]byte, error) {
 	return raw, nil
 }
 
-func countedFrame(status SessionStatus, opt bitmask.Byte, metaLen int, netByte byte, hasNet bool) bool {
-	switch status {
+// The gate receives one encoded frame per write. Only New and UDP Keep
+// carry a destination after the four fixed metadata bytes.
+func countedFrame(header []byte) bool {
+	if len(header) < 6 {
+		return false
+	}
+	metaLen := int(binary.BigEndian.Uint16(header))
+	if metaLen < 4 || len(header) < 2+metaLen {
+		return false
+	}
+	var network TargetNetwork
+	if metaLen > 4 {
+		network = TargetNetwork(header[6])
+	}
+	switch SessionStatus(header[4]) {
 	case SessionStatusNew:
-		return hasNet && netByte != byte(TargetNetworkUDP)
+		return network == TargetNetworkTCP
 	case SessionStatusKeep:
-		if !opt.Has(OptionData) {
-			return false
-		}
-		if opt.Has(OptionBulk) {
-			return false
-		}
-		// OptionSeq places sequence bytes at offset 6, not a TargetNetwork byte.
-		if !opt.Has(OptionSeq) && hasNet && netByte == byte(TargetNetworkUDP) {
-			return false
-		}
-		return true
+		opt := bitmask.Byte(header[5])
+		return network != TargetNetworkUDP && opt.Has(OptionData) && !opt.Has(OptionBulk)
 	case SessionStatusEnd:
 		return true
 	default:
 		return false
 	}
-}
-
-func parseMetaPrefix(b []byte) (status SessionStatus, opt bitmask.Byte, metaLen int, netByte byte, hasNet bool, ok bool) {
-	if len(b) < 6 {
-		return 0, 0, 0, 0, false, false
-	}
-	metaLen = int(uint16(b[0])<<8 | uint16(b[1]))
-	if len(b) < 2+metaLen {
-		return 0, 0, 0, 0, false, false
-	}
-	status = SessionStatus(b[4])
-	opt = bitmask.Byte(b[5])
-	if metaLen > 4 {
-		netByte = b[6]
-		hasNet = true
-	}
-	return status, opt, metaLen, netByte, hasNet, true
 }
 
 func chainFP(prev, seq uint64, sid uint16, ln int, crc uint32) uint64 {
@@ -808,21 +795,12 @@ func (g *carrierGate) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (g *carrierGate) writeCounted(mb buf.MultiBuffer) error {
-	status, opt, metaLen, netByte, hasNet, ok := parseMetaPrefix(mb[0].Bytes())
-	if !ok {
+	header := mb[0].Bytes()
+	if !countedFrame(header) {
 		return g.forwardUncounted(mb)
 	}
-	var sid uint16
-	if first := mb[0].Bytes(); len(first) >= 4 {
-		sid = uint16(first[2])<<8 | uint16(first[3])
-	}
-	if !countedFrame(status, opt, metaLen, netByte, hasNet) {
-		return g.forwardUncounted(mb)
-	}
-	var need int64
-	for _, b := range mb {
-		need += int64(len(b.Bytes()))
-	}
+	sid := binary.BigEndian.Uint16(header[2:])
+	need := int64(mb.Len())
 	// Reserve credit before sendMu so a cap-blocked stream doesn't stall other senders.
 	for {
 		if err := g.reserve(need, sid); err != nil {
@@ -1318,21 +1296,19 @@ func (c *carrier) ackHeartbeat(stop func() bool, skipSuspended bool) {
 // --- Handover Registry ---
 
 type suspendedWorker struct {
-	token      [16]byte
-	epoch      uint64
-	user       string
-	sessions   map[uint16]*Session
-	active     int
-	oldCarrier *carrier
-	tx         uint64
-	rx         uint64
-	tipRx      uint64
-	gate       *carrierGate
-	done       *tokenDone
-	quiesced   <-chan struct{}
-	parkedAt   time.Time
-	expiresAt  time.Time
-	deadline   time.Time
+	token     [16]byte
+	epoch     uint64
+	user      string
+	sessions  map[uint16]*Session
+	tx        uint64
+	rx        uint64
+	tipRx     uint64
+	gate      *carrierGate
+	done      *tokenDone
+	quiesced  <-chan struct{}
+	parkedAt  time.Time
+	expiresAt time.Time
+	deadline  time.Time
 }
 
 func (sw *suspendedWorker) refreshExpiry(now time.Time) {
@@ -1358,12 +1334,7 @@ func closeParkedSessions(sw *suspendedWorker) {
 			s.abort()
 		}
 	}
-	if sw.oldCarrier != nil {
-		XTCPManager.detachCarrier(sw.oldCarrier)
-		sw.oldCarrier = nil
-	}
 	sw.sessions = nil
-	sw.active = 0
 	sw.gate = nil
 }
 
@@ -1585,31 +1556,18 @@ func liveRegRemove(token [16]byte, w *ServerWorker) {
 
 // --- Client Lifecycle ---
 
-func newResumableClientWorker(
-	poolCtx context.Context,
-	physCtx context.Context,
-	physCancel context.CancelFunc,
-	stream buf.Link,
-	strategy ClientStrategy,
-	policy ResumePolicy,
-	tag string,
-	open func(context.Context) (context.Context, *buf.Link, error),
-	pool *Pool,
-) *ClientWorker {
+func (p *Pool) newResumableWorker(physCtx context.Context, physCancel context.CancelFunc, stream buf.Link) *ClientWorker {
 	token, err := NewToken()
 	if err != nil {
-		return NewClientWorker(physCtx, stream, strategy)
+		return NewClientWorker(physCtx, stream, p.strategy)
 	}
-	c := newCarrier(poolCtx, stream, 16*time.Second, true)
+	c := newCarrier(p.ctx, stream, 16*time.Second, true)
 	c.setPhys(stream, physCancel)
-	c.ackIntervalMs = policy.AckEveryMs
+	c.ackIntervalMs = p.resume.AckEveryMs
 	w := &ClientWorker{
 		carrier:   c,
-		strategy:  strategy,
-		resume:    policy,
-		tag:       tag,
-		pool:      pool,
-		open:      open,
+		strategy:  p.strategy,
+		pool:      p,
 		token:     token,
 		createdAt: time.Now(),
 		negReply:  make(chan struct{}, 1),
@@ -1618,7 +1576,7 @@ func newResumableClientWorker(
 	w.epoch.Store(1)
 	c.clientWorker = w
 
-	g := newCarrierGate(stream.Writer, c.ctx.Done(), policy)
+	g := newCarrierGate(stream.Writer, c.ctx.Done(), p.resume)
 	g.dir = "up"
 	g.SetLabel(tokenString(token))
 	g.setOnCarrierError(func(expectedEpoch uint64) {
@@ -1635,7 +1593,7 @@ func newResumableClientWorker(
 	}
 
 	go c.runPhys(physCtx, c.rx.generation(), stream.Reader, nil, nil)
-	go c.watchHalfOpen(policy.AckTimeout, nil, func() bool {
+	go c.watchHalfOpen(p.resume.AckTimeout, nil, func() bool {
 		w.halfOpenTriggered.Store(true)
 		w.enterSuspend()
 		w.startSupervisor()
@@ -1686,7 +1644,7 @@ func (m *ClientWorker) enterSuspendGuarded(expectedEpoch uint64, checkEpoch bool
 	}
 	firstEntry := m.suspendEnd.IsZero()
 	if firstEntry {
-		timeout := m.resume.SuspendTimeout
+		timeout := m.pool.resume.SuspendTimeout
 		if timeout <= 0 {
 			timeout = 10 * time.Second
 		}
@@ -1744,7 +1702,7 @@ func (m *ClientWorker) clearSuspendedForEpoch(expectedEpoch, peerRx uint64) bool
 }
 
 func (m *ClientWorker) startSupervisor() {
-	if m.open == nil || m.Closed() || !m.supervising.CompareAndSwap(false, true) {
+	if m.pool == nil || m.Closed() || !m.supervising.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -1754,7 +1712,7 @@ func (m *ClientWorker) startSupervisor() {
 				m.startSupervisor()
 			}
 		}()
-		delays := m.resume.RedialDelays
+		delays := m.pool.resume.RedialDelays
 		if len(delays) == 0 {
 			delays = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
 		}
@@ -1767,7 +1725,7 @@ func (m *ClientWorker) startSupervisor() {
 				m.cancel(io.ErrClosedPipe)
 				return
 			}
-			if di > 0 || m.pool == nil || !m.pool.hasStandby() {
+			if di > 0 || !m.pool.hasStandby() {
 				dl := min(delays[di%len(delays)], rem)
 				t := time.NewTimer(dl)
 				select {
@@ -1790,7 +1748,7 @@ func (m *ClientWorker) startSupervisor() {
 }
 
 func (m *ClientWorker) redialAttempt() {
-	if m.Closed() || !m.IsSuspended() || m.open == nil {
+	if m.Closed() || !m.IsSuspended() {
 		return
 	}
 	select {
@@ -1815,21 +1773,18 @@ func (m *ClientWorker) redialAttempt() {
 		err           error
 		usedStandby   bool
 	)
-	if m.pool != nil {
-		if sbCtx, sbCancel, sbLink, ok := m.pool.takeStandby(); ok {
-			stopWatch := context.AfterFunc(m.ctx, func() {
-				closeLink(sbCancel, sbLink)
-			})
-			physCtx, physLink, usedStandby = sbCtx, sbLink, true
-			attemptCancel = func() {
-				stopWatch()
-				sbCancel()
-			}
-			m.pool.ensureStandby()
+	if sbCtx, sbCancel, sbLink, ok := m.pool.takeStandby(); ok {
+		stopWatch := context.AfterFunc(m.ctx, func() {
+			closeLink(sbCancel, sbLink)
+		})
+		physCtx, physLink, usedStandby = sbCtx, sbLink, true
+		attemptCancel = func() {
+			stopWatch()
+			sbCancel()
 		}
-	}
-	if !usedStandby {
-		physCtx, attemptCancel, physLink, err = dialWithTimeout(m.ctx, wait, m.open)
+		m.pool.ensureStandby()
+	} else {
+		physCtx, attemptCancel, physLink, err = dialWithTimeout(m.ctx, wait, m.pool.open)
 	}
 	abortAttempt := func() {
 		closeLink(attemptCancel, physLink)
@@ -1854,7 +1809,7 @@ func (m *ClientWorker) redialAttempt() {
 		if rem <= 0 {
 			return
 		}
-		physCtx, attemptCancel, physLink, err = dialWithTimeout(m.ctx, min(8*time.Second, rem), m.open)
+		physCtx, attemptCancel, physLink, err = dialWithTimeout(m.ctx, min(8*time.Second, rem), m.pool.open)
 		if err != nil || m.Closed() || !m.IsSuspended() {
 			abortAttempt()
 			return
@@ -1908,7 +1863,7 @@ func (m *ClientWorker) redialAttempt() {
 }
 
 func (m *ClientWorker) handleClientResumeReply(meta *FrameMetadata, reader *buf.BufferedReader) error {
-	if !m.resume.Enabled {
+	if m.pool == nil {
 		return nonParkable(errors.New("unexpected resume status"))
 	}
 	if !meta.Option.Has(OptionData) {
@@ -1926,8 +1881,8 @@ func (m *ClientWorker) handleClientResumeReply(meta *FrameMetadata, reader *buf.
 		return nonParkable(errors.New("resume token mismatch"))
 	}
 	prevSaw := m.sawResumeReply.Swap(true)
-	if m.tag != "" {
-		clearV2Fails(m.tag)
+	if m.pool.tag != "" {
+		clearV2Fails(m.pool.tag)
 	}
 	curEpoch := m.epoch.Load()
 	if rp.Epoch == 0 {
@@ -1985,7 +1940,7 @@ func (m *ClientWorker) handleClientResumeReply(meta *FrameMetadata, reader *buf.
 }
 
 func (m *ClientWorker) handleStatusAck(meta *FrameMetadata, reader *buf.BufferedReader) error {
-	if !m.resume.Enabled {
+	if m.pool == nil {
 		return nonParkable(errors.New("unexpected ack status"))
 	}
 	return m.carrier.handleStatusAck(meta, reader, tokenString(m.token))
@@ -2072,10 +2027,6 @@ func (w *ServerWorker) adoptEntry(ctx context.Context, rp ResumePayload, entry *
 		adopted = append(adopted, s)
 	}
 	w.Unlock()
-
-	if entry.oldCarrier != nil {
-		XTCPManager.rebindCarrier(entry.oldCarrier, w.carrier)
-	}
 
 	for _, s := range adopted {
 		if s.isReadyToWrite() {
@@ -2278,17 +2229,15 @@ func (w *ServerWorker) parkForResume(ctx context.Context) bool {
 	}
 	liveRegRemove(w.resumeToken, w)
 	hsPut(w.resumeToken, &suspendedWorker{
-		sessions:   parkedSessions,
-		active:     parkedActive,
-		oldCarrier: w.carrier,
-		gate:       g,
-		tx:         w.gateTx(),
-		rx:         snap,
-		tipRx:      snapTip,
-		epoch:      w.resumeEpoch,
-		user:       user,
-		done:       w.resumeDone,
-		quiesced:   w.quiesced,
+		sessions: parkedSessions,
+		gate:     g,
+		tx:       w.gateTx(),
+		rx:       snap,
+		tipRx:    snapTip,
+		epoch:    w.resumeEpoch,
+		user:     user,
+		done:     w.resumeDone,
+		quiesced: w.quiesced,
 	})
 	w.interruptPhys()
 	errors.LogInfo(ctx, "multiplex resume: parked ", parkedActive, " sessions token ", tokenString(w.resumeToken), " epoch ", w.resumeEpoch, " for rebind")

@@ -57,6 +57,19 @@ func TestFrameEndpoints(t *testing.T) {
 	}
 }
 
+func TestRejectRetiredFrameLayout(t *testing.T) {
+	// This layout used session zero for every TCP stream and appended a separate ID.
+	// Treating it as a native New frame would alias unrelated streams.
+	wire, err := hex.DecodeString("001c000001040101bb017f00000101020304050607080000000000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta multiplex.FrameMetadata
+	if err := meta.Unmarshal(bytes.NewReader(wire), false); err == nil {
+		t.Fatal("accepted retired frame layout as a native TCP stream")
+	}
+}
+
 func BenchmarkFrameWrite(b *testing.B) {
 	frame := multiplex.FrameMetadata{
 		Target:        net.TCPDestination(net.DomainAddress("www.example.com"), net.Port(80)),

@@ -65,7 +65,6 @@ func (m *Manager) Close() error {
 	for tag, h := range m.taggedHandler {
 		errs = append(errs, h.Close())
 		multiplex.UnregisterResumePolicy(tag)
-		multiplex.UnregisterXTCPPolicy(tag)
 	}
 
 	for _, h := range m.untaggedHandlers {
@@ -151,7 +150,6 @@ func (m *Manager) removeHandler(tag string) {
 		m.defaultHandler = nil
 	}
 	multiplex.UnregisterResumePolicy(tag)
-	multiplex.UnregisterXTCPPolicy(tag)
 }
 
 func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {

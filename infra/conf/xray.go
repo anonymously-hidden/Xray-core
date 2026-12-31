@@ -178,39 +178,6 @@ func (m *MuxResumeConfig) ToPolicy() multiplex.ResumePolicy {
 	return p
 }
 
-// XTCPConfig is the opt-in JSON sibling for native VLESS multiplex XTCP (no proto change).
-// Example:
-// "xtcp": {"enabled": true, "fastThreshold": 15360, "burstThreshold": 65536, "burstWindowMs": 200, "maxReorderBytes": 4194304}
-type XTCPConfig struct {
-	Enabled         bool `json:"enabled"`
-	FastThreshold   int  `json:"fastThreshold"`
-	BurstThreshold  int  `json:"burstThreshold"`
-	BurstWindowMs   int  `json:"burstWindowMs"`
-	MaxReorderBytes int  `json:"maxReorderBytes"`
-}
-
-// ToPolicy converts JSON config to a multiplex.XTCPPolicy with defaults and positive overrides.
-func (c *XTCPConfig) ToPolicy() multiplex.XTCPPolicy {
-	if c == nil || !c.Enabled {
-		return multiplex.XTCPPolicy{}
-	}
-	p := multiplex.DefaultXTCPPolicy()
-	p.Enabled = true
-	if c.FastThreshold > 0 {
-		p.FastThreshold = c.FastThreshold
-	}
-	if c.BurstThreshold > 0 {
-		p.BurstThreshold = c.BurstThreshold
-	}
-	if c.BurstWindowMs > 0 {
-		p.BurstWindow = time.Duration(c.BurstWindowMs) * time.Millisecond
-	}
-	if c.MaxReorderBytes > 0 {
-		p.MaxReorderBytes = int64(c.MaxReorderBytes)
-	}
-	return p
-}
-
 type InboundDetourConfig struct {
 	Protocol       string           `json:"protocol"`
 	PortList       *PortList        `json:"port"`
@@ -313,7 +280,6 @@ type OutboundDetourConfig struct {
 	ProxySettings  *json.RawMessage `json:"proxySettings"`
 	LegacyMux      json.RawMessage  `json:"mux,omitempty"`
 	MuxResume      *MuxResumeConfig `json:"muxResume,omitempty"`
-	XTCP           *XTCPConfig      `json:"xtcp,omitempty"`
 	TargetStrategy string           `json:"targetStrategy"`
 }
 
@@ -468,11 +434,6 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 			return nil, errors.New(`"muxResume.enabled" requires the outbound to have a "tag" (policies are per-tag; untagged would silently do nothing)`)
 		}
 	}
-	if c.XTCP != nil && c.XTCP.Enabled {
-		if c.Tag == "" {
-			return nil, errors.New(`"xtcp.enabled" requires the outbound to have a "tag" (policies are per-tag; untagged would silently do nothing)`)
-		}
-	}
 
 	settings := []byte("{}")
 	if c.Settings != nil {
@@ -488,11 +449,6 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 	if c.MuxResume != nil && c.MuxResume.Enabled {
 		if vc, ok := rawConfig.(*VLessOutboundConfig); ok && vc.HasVisionFlow() {
 			return nil, errors.New(`"muxResume" is useless with "flow":"xtls-rprx-vision": the server restricts Vision mux to UDP-only and breaks the TCP sessions resume protects`)
-		}
-	}
-	if c.XTCP != nil && c.XTCP.Enabled {
-		if vc, ok := rawConfig.(*VLessOutboundConfig); ok && vc.HasVisionFlow() {
-			return nil, errors.New(`"xtcp" is incompatible with "flow":"xtls-rprx-vision": the server restricts Vision mux to UDP-only`)
 		}
 	}
 	ts, err := rawConfig.(Buildable).Build()
@@ -555,12 +511,6 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error) 
 			errors.LogWarning(context.Background(), `"muxResume.enabled" on outbound "`, c.Tag, `" has no effect without "settings.multiplex"`)
 		}
 		multiplex.RegisterResumePolicy(c.Tag, c.MuxResume.ToPolicy())
-	}
-	if c.XTCP != nil && c.XTCP.Enabled {
-		if mp, ok := ts.(interface{ GetMultiplex() *vless.Multiplex }); !ok || mp.GetMultiplex() == nil {
-			errors.LogWarning(context.Background(), `"xtcp.enabled" on outbound "`, c.Tag, `" has no effect without "settings.multiplex"`)
-		}
-		multiplex.RegisterXTCPPolicy(c.Tag, c.XTCP.ToPolicy())
 	}
 
 	return &configpb.OutboundHandlerConfig{

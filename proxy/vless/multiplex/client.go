@@ -22,7 +22,6 @@ type Client struct {
 	config *vless.Multiplex
 	tcp    *Pool
 	udp    *Pool
-	xtcp   *xtcpClient
 }
 
 func NewClient(ctx context.Context, config *vless.Multiplex, network string, open func(context.Context) (context.Context, *buf.Link, error)) *Client {
@@ -31,7 +30,6 @@ func NewClient(ctx context.Context, config *vless.Multiplex, network string, ope
 
 func NewClientWithTag(ctx context.Context, config *vless.Multiplex, network string, tag string, open func(context.Context) (context.Context, *buf.Link, error)) *Client {
 	c := &Client{config: config}
-	policy := LookupResumePolicy(tag)
 	pool := func(maxInnerConns, maxReuseTimes int32, resume ResumePolicy, resumeTag string) *Pool {
 		if network == "xdrive" {
 			maxInnerConns = max(maxInnerConns, 128)
@@ -40,10 +38,7 @@ func NewClientWithTag(ctx context.Context, config *vless.Multiplex, network stri
 		return NewPoolWithResume(ctx, ClientStrategy{MaxInnerConns: uint32(maxInnerConns), MaxReuseTimes: uint32(maxReuseTimes)}, resume, resumeTag, open)
 	}
 	if config.MaxInnerConns > 0 || network == "xdrive" {
-		c.tcp = pool(config.MaxInnerConns, config.MaxReuseTimes, policy, tag)
-	}
-	if xtcpPolicy := LookupXTCPPolicy(tag); xtcpPolicy.Enabled {
-		c.xtcp = newXTCPClient(ctx, xtcpPolicy, policy, tag, open)
+		c.tcp = pool(config.MaxInnerConns, config.MaxReuseTimes, LookupResumePolicy(tag), tag)
 	}
 	if config.XudpMaxInnerConns > 0 {
 		c.udp = pool(config.XudpMaxInnerConns, config.XudpMaxReuseTimes, DisabledPolicy(), "")
@@ -55,11 +50,8 @@ func (c *Client) Dispatch(ctx context.Context, link *buf.Link) (bool, error) {
 	if c == nil {
 		return false, nil
 	}
-	target := session.OutboundFromContext(ctx).Target
-	if target.Network == net.Network_TCP && c.xtcp != nil {
-		return true, c.xtcp.Dispatch(ctx, link, target)
-	}
 	pool := c.tcp
+	target := session.OutboundFromContext(ctx).Target
 	if target.Network == net.Network_UDP && c.udp != nil {
 		pool = c.udp
 	}
@@ -200,7 +192,7 @@ func (p *Pool) Admit(ctx context.Context, s *Session) error {
 	if err == nil {
 		useV2 = p.resume.Enabled && !isV2Banned(p.tag)
 		if useV2 {
-			worker = newResumableClientWorker(p.ctx, physicalCtx, cancel, *physicalLink, p.strategy, p.resume, p.tag, p.open, p)
+			worker = p.newResumableWorker(physicalCtx, cancel, *physicalLink)
 		} else {
 			worker = NewClientWorker(physicalCtx, *physicalLink, p.strategy)
 		}
@@ -301,7 +293,7 @@ func (p *Pool) takeStandby() (context.Context, context.CancelFunc, *buf.Link, bo
 }
 
 func (p *Pool) ensureStandby() {
-	if p == nil || !p.resume.Enabled || isV2Banned(p.tag) || p.open == nil || p.ctx.Err() != nil {
+	if !p.resume.Enabled || isV2Banned(p.tag) || p.open == nil || p.ctx.Err() != nil {
 		return
 	}
 	p.access.Lock()
@@ -356,10 +348,7 @@ type ClientWorker struct {
 	*carrier
 	strategy ClientStrategy
 
-	resume              ResumePolicy
-	tag                 string
-	pool                *Pool
-	open                func(context.Context) (context.Context, *buf.Link, error)
+	pool                *Pool // Set only for resumable workers.
 	token               [16]byte
 	epoch               atomic.Uint64
 	targetEpoch         atomic.Uint64

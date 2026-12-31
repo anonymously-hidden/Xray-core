@@ -26,6 +26,20 @@ func TestXDrivePoolLimits(t *testing.T) {
 	}
 }
 
+func TestClientResumePools(t *testing.T) {
+	tag := t.Name()
+	RegisterResumePolicy(tag, DefaultResumePolicy())
+	defer UnregisterResumePolicy(tag)
+	config := &vless.Multiplex{MaxInnerConns: 1, XudpMaxInnerConns: 1}
+	client := NewClientWithTag(t.Context(), config, "", tag, nil)
+	if !client.tcp.resume.Enabled || client.tcp.tag != tag || client.udp.resume.Enabled {
+		t.Fatal("expected only the tagged TCP pool to use resume")
+	}
+	if NewClient(t.Context(), config, "", nil).tcp.resume.Enabled {
+		t.Fatal("untagged TCP pool inherited resume")
+	}
+}
+
 func TestClientUDP443Policy(t *testing.T) {
 	ctx := session.ContextWithOutbound(t.Context(), &session.Outbound{
 		Target: net.UDPDestination(net.LocalHostIP, 443),

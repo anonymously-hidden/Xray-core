@@ -49,15 +49,6 @@ type carrier struct {
 
 	clientWorker *ClientWorker
 	serverWorker *ServerWorker
-	xtcpRx       atomic.Pointer[func(*FrameMetadata, buf.MultiBuffer) error]
-}
-
-func (c *carrier) setXTCPRx(fn func(*FrameMetadata, buf.MultiBuffer) error) {
-	if fn == nil {
-		c.xtcpRx.Store(nil)
-		return
-	}
-	c.xtcpRx.Store(&fn)
 }
 
 func newCarrier(parent context.Context, link buf.Link, idle time.Duration, client bool) *carrier {
@@ -343,20 +334,6 @@ func (c *carrier) Close() error {
 	return nil
 }
 
-func (c *carrier) addXTCPActive(delta int) {
-	c.Lock()
-	if !c.Closed() {
-		c.active += delta
-		if c.active < 0 {
-			c.active = 0
-		}
-		if delta > 0 {
-			c.count++
-		}
-	}
-	c.Unlock()
-}
-
 func (c *carrier) shutdown() {
 	c.Lock()
 	c.timer.Stop()
@@ -368,9 +345,6 @@ func (c *carrier) shutdown() {
 	for _, s := range sessions {
 		s.abort()
 	}
-	if !c.client && (c.serverWorker == nil || !c.serverWorker.parkOnce.Load()) {
-		XTCPManager.detachCarrier(c)
-	}
 	c.cancelPhys()
 	c.interruptPhysRW(false, true)
 }
@@ -381,40 +355,6 @@ func (c *carrier) readFrame(ctx context.Context, gen uint64, meta *FrameMetadata
 	g := c.gate.Load()
 	if g != nil {
 		g.touchAckTime()
-	}
-	if meta.Option.Has(OptionSeq) {
-		var mb buf.MultiBuffer
-		if data {
-			var err error
-			mb, err = readFullPayload(reader)
-			if err != nil {
-				return err
-			}
-		}
-		if g != nil {
-			counted := (meta.SessionStatus != SessionStatusKeep || data) && !(meta.SessionStatus == SessionStatusKeep && meta.Option.Has(OptionBulk))
-			n, ok := c.rx.admit(gen, counted, meta.SessionID, mb)
-			if !ok {
-				buf.ReleaseMulti(mb)
-				return nil
-			}
-			if counted {
-				traceAdmit(nil, n, meta.SessionID, mb, c.rxDir())
-				c.maybeSendAck()
-			}
-		}
-		if c.client {
-			if fn := c.xtcpRx.Load(); fn != nil && *fn != nil {
-				return (*fn)(meta, mb)
-			}
-			buf.ReleaseMulti(mb)
-			return nil
-		}
-		if c.serverWorker != nil {
-			return c.serverWorker.handleServerXTCPFrame(ctx, meta, mb)
-		}
-		buf.ReleaseMulti(mb)
-		return nil
 	}
 	switch meta.SessionStatus {
 	case SessionStatusResume:
@@ -619,9 +559,9 @@ func (c *carrier) runClientV2(physCtx context.Context, gen uint64, physReader bu
 	// Instant-death handshake failure before any Resume reply: record v2 failure
 	// streak and fail fast instead of suspending against a non-v2 server.
 	if !w.halfOpenTriggered.Load() && !w.sawResumeReply.Load() && time.Since(w.createdAt) < 5*time.Second {
-		if w.tag != "" && recordV2Fail(w.tag) >= 3 {
-			banV2(w.tag, w.resume.NoV2CacheTTL)
-			clearV2Fails(w.tag)
+		if tag := w.pool.tag; tag != "" && recordV2Fail(tag) >= 3 {
+			banV2(tag, w.pool.resume.NoV2CacheTTL)
+			clearV2Fails(tag)
 		}
 		if errors.Cause(err) == io.EOF {
 			err = nil

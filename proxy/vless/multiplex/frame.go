@@ -25,8 +25,7 @@ const (
 const (
 	OptionData  bitmask.Byte = 0x01
 	OptionError bitmask.Byte = 0x02
-	OptionSeq   bitmask.Byte = 0x04 // XTCP: trailing [GlobalID:8][Seq:8 BE]
-	OptionBulk  bitmask.Byte = 0x08 // XTCP: lane hint (0 = fast, 1 = bulk)
+	OptionBulk  bitmask.Byte = 0x08 // muxResume: TCP Keep data excluded from replay
 )
 
 type TargetNetwork byte
@@ -57,7 +56,6 @@ type FrameMetadata struct {
 	Option        bitmask.Byte
 	SessionStatus SessionStatus
 	GlobalID      [8]byte
-	Seq           uint64
 	Inbound       *session.Inbound
 }
 
@@ -83,10 +81,7 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 		if err := addrParser.WriteAddressPort(b, f.Target.Address, f.Target.Port); err != nil {
 			return err
 		}
-		if f.Option.Has(OptionSeq) {
-			b.Write(f.GlobalID[:])
-			binary.BigEndian.PutUint64(b.Extend(8), f.Seq)
-		} else if f.Inbound != nil {
+		if f.Inbound != nil {
 			for _, dst := range [...]net.Destination{f.Inbound.Source, f.Inbound.Local} {
 				if dst.Network != net.Network_TCP && dst.Network != net.Network_UDP {
 					break
@@ -99,9 +94,6 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 		} else if b.UDP != nil { // make sure it's user's proxy request
 			b.Write(f.GlobalID[:]) // no need to check whether it's empty
 		}
-	} else if f.Option.Has(OptionSeq) {
-		b.Write(f.GlobalID[:])
-		binary.BigEndian.PutUint64(b.Extend(8), f.Seq)
 	} else if b.UDP != nil {
 		b.WriteByte(byte(TargetNetworkUDP))
 		if err := addrParser.WriteAddressPort(b, b.UDP.Address, b.UDP.Port); err != nil {
@@ -134,10 +126,13 @@ func (f *FrameMetadata) UnmarshalFromBuffer(b *buf.Buffer, readSourceAndLocal bo
 	f.SessionID = binary.BigEndian.Uint16(b.BytesTo(2))
 	f.SessionStatus = SessionStatus(b.Byte(2))
 	f.Option = bitmask.Byte(b.Byte(3))
+	// The retired 0x04 layout identified streams outside the native session ID.
+	if f.Option.Has(0x04) {
+		return nonParkable(errors.New("unsupported multiplex frame option: ", f.Option))
+	}
 	f.Target.Network = net.Network_Unknown
-	f.Seq = 0
 
-	if f.SessionStatus == SessionStatusNew || (f.SessionStatus == SessionStatusKeep && !f.Option.Has(OptionSeq) && b.Len() > 4 &&
+	if f.SessionStatus == SessionStatusNew || (f.SessionStatus == SessionStatusKeep && b.Len() > 4 &&
 		TargetNetwork(b.Byte(4)) == TargetNetworkUDP) { // MUST check the flag first
 		if b.Len() < 8 {
 			return errors.New("insufficient buffer: ", b.Len())
@@ -148,26 +143,6 @@ func (f *FrameMetadata) UnmarshalFromBuffer(b *buf.Buffer, readSourceAndLocal bo
 			return err
 		}
 		f.Target = target
-	}
-
-	if f.Option.Has(OptionSeq) {
-		switch f.SessionStatus {
-		case SessionStatusNew:
-			if f.Target.Network != net.Network_TCP {
-				return errors.New("XTCP requires TCP target network: ", f.Target.Network)
-			}
-		case SessionStatusKeep, SessionStatusEnd:
-			b.Advance(4)
-		default:
-			return errors.New("XTCP OptionSeq not allowed on status: ", f.SessionStatus)
-		}
-		if b.Len() < 16 {
-			return errors.New("insufficient buffer for XTCP metadata: ", b.Len())
-		}
-		copy(f.GlobalID[:], b.BytesTo(8))
-		f.Seq = binary.BigEndian.Uint64(b.Bytes()[8:16])
-		b.Advance(16)
-		return nil
 	}
 
 	if f.SessionStatus == SessionStatusNew && readSourceAndLocal {

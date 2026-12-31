@@ -34,18 +34,19 @@ func newLinkPair() (*buf.Link, *buf.Link) {
 	return uplink, downlink
 }
 
-func TestXTCPDispatchTarget(t *testing.T) {
+func TestResumeDispatchTarget(t *testing.T) {
 	tag := t.Name()
-	multiplex.RegisterXTCPPolicy(tag, multiplex.DefaultXTCPPolicy())
-	defer multiplex.UnregisterXTCPPolicy(tag)
+	multiplex.RegisterResumePolicy(tag, multiplex.DefaultResumePolicy())
+	defer multiplex.UnregisterResumePolicy(tag)
 
-	serverLink, clientLink := newLinkPair()
-	server := multiplex.NewServerWorker(t.Context(), func(_ context.Context, dest net.Destination, link *buf.Link) error {
+	dispatch := func(_ context.Context, dest net.Destination, link *buf.Link) error {
 		defer common.Close(link.Writer)
 		return link.Writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte(dest.String()))})
-	}, serverLink)
-	defer server.Close()
-	client := multiplex.NewClientWithTag(t.Context(), &vless.Multiplex{}, "", tag, func(ctx context.Context) (context.Context, *buf.Link, error) {
+	}
+	client := multiplex.NewClientWithTag(t.Context(), &vless.Multiplex{MaxInnerConns: 1}, "", tag, func(ctx context.Context) (context.Context, *buf.Link, error) {
+		// The pool may also open a standby carrier.
+		serverLink, clientLink := newLinkPair()
+		multiplex.NewServerWorker(ctx, dispatch, serverLink)
 		return ctx, clientLink, nil
 	})
 
@@ -58,13 +59,14 @@ func TestXTCPDispatchTarget(t *testing.T) {
 	})
 	input, writer := pipe.New()
 	defer writer.Close()
+	common.Must(writer.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("request"))}))
 	var reply buf.MultiBufferContainer
 	defer reply.Close()
 	if handled, err := client.Dispatch(ctx, &buf.Link{Reader: input, Writer: &reply}); !handled || err != nil {
-		t.Fatalf("XTCP dispatch = (%t, %v)", handled, err)
+		t.Fatalf("dispatch = (%t, %v)", handled, err)
 	}
 	if got := reply.String(); got != target.String() {
-		t.Fatalf("XTCP server received %q, want %q", got, target)
+		t.Fatalf("server received %q, want %q", got, target)
 	}
 }
 
