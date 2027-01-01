@@ -3,6 +3,7 @@ package xdrive
 import (
 	"context"
 	gotls "crypto/tls"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -30,7 +31,7 @@ func TestServiceClientChromium(t *testing.T) {
 	client := func(h1Hosts *sync.Map) *http.Client {
 		clientSec := &tls.Config{PinnedPeerCertSha256: [][]byte{ctHash[:]}, NextProtocol: []string{"h2", "http/1.1"}}
 		settings := &internet.MemoryStreamConfig{ProtocolSettings: &Config{}, SecurityType: "tls", SecuritySettings: clientSec}
-		c := newServiceClient(context.Background(), h1Hosts, settings, 10*time.Second, 4)
+		c := &http.Client{Transport: newServiceTransport(context.Background(), h1Hosts, settings, 10*time.Second, 4)}
 		t.Cleanup(func() { c.Transport.(*serviceTransport).Close() })
 		return c
 	}
@@ -126,4 +127,50 @@ func TestChromiumH2Fallback(t *testing.T) {
 func port(ln net.Listener) string {
 	_, p, _ := net.SplitHostPort(ln.Addr().String())
 	return p
+}
+
+func TestDriveAnnouncementErrors(t *testing.T) {
+	// Retry malformed announcements. A legacy ring stays incompatible.
+	const legacy = `{"lazy":true,"u":{"s":["up"],"w":"uw"},"d":{"s":["down"],"w":"dw"}}`
+	for description, want := range map[string]error{
+		"invalid base64": errInvalidAnnouncement,
+		base64.StdEncoding.EncodeToString([]byte("{")):    errInvalidAnnouncement,
+		base64.StdEncoding.EncodeToString([]byte(legacy)): errIncompatibleDriveAnnouncement,
+	} {
+		s := new(driveStorage)
+		if r, err := s.readRing(t.Context(), "session", Entry{driveDescription: description}); r != nil || err != want {
+			t.Errorf("readRing(%q): got %v, %v; want nil, %v", description, r, err, want)
+		}
+	}
+}
+
+func TestDriveSlotReuse(t *testing.T) {
+	w := slotWriter{slots: make([]slotSend, slotDepth), nextWriteGeneration: slotDepth}
+	w.slots[0].writeSettled = true
+	w.peerReceipt.acceptedBytes = 100 // Later data can arrive before generation zero.
+	if ready, tail := w.ringReuseAdmission(); ready || tail != 1 {
+		t.Fatal("byte count alone allowed slot reuse")
+	}
+	w.peerReceipt.firstMissingGeneration = 1
+	w.slots[0].writeSettled = false
+	if ready, _ := w.ringReuseAdmission(); ready {
+		t.Fatal("slot reused while its previous upload was pending")
+	}
+	w.slots[0].writeSettled = true
+	if ready, _ := w.ringReuseAdmission(); !ready {
+		t.Fatal("slot still blocked after upload and receipt")
+	}
+}
+
+func TestDriveCooldown(t *testing.T) {
+	s := &driveStorage{driveShared: &driveShared{requestPace: newDrivePacer()}}
+	s.delayRequests(http.Header{"Retry-After": {"600"}})
+	s.delayRequests(http.Header{"Retry-After": {"1"}})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for _, pacer := range []*drivePacer{nil, &s.requestPace} {
+		if err := s.pace(ctx, pacer, driveNonUploadRequestSpacing); err != errDriveCooldown {
+			t.Fatalf("long cooldown: got %v, want %v", err, errDriveCooldown)
+		}
+	}
 }

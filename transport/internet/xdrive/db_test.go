@@ -263,6 +263,13 @@ func TestDBMaxSegment(t *testing.T) {
 	}
 }
 
+func TestLocalTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	config := &Config{Service: "local", Endpoint: t.TempDir(), SegmentBytes: 32768}
+	checkTransport(t, ctx, &internet.MemoryStreamConfig{ProtocolSettings: config})
+}
+
 func TestWALCursor(t *testing.T) {
 	t.Run("local", func(t *testing.T) {
 		s, err := newLocalStorage(t.TempDir())
@@ -292,12 +299,12 @@ func checkWALCursor(t *testing.T, s Storage) {
 	}
 	put(0)
 	put(2)
-	r := walReader{ctx: ctx, storage: s, prefix: p, params: paramsFromConfig(&Config{}), seq: 1, ch: make(chan []byte, 3)}
+	r := walReader{ctx: ctx, storage: s, prefix: p, params: paramsForStorage(&Config{}, nil), seq: 1, ch: make(chan readChunk, 3)}
 	if advanced, _, err := r.poll(); err != nil || advanced || r.holeSince.IsZero() {
 		t.Fatalf("missing segment not detected: %v", err)
 	}
 	put(1)
-	if _, _, err := r.poll(); err != nil || r.seq != 3 || len(r.ch) != 2 || (<-r.ch)[0] != 1 || (<-r.ch)[0] != 2 {
+	if _, _, err := r.poll(); err != nil || r.seq != 3 || len(r.ch) != 2 || (<-r.ch).data[0] != 1 || (<-r.ch).data[0] != 2 {
 		t.Fatalf("out of order delivery: %v", err)
 	}
 	if l, ok := s.(walLister); ok {
